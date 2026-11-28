@@ -578,6 +578,12 @@ end
 -- 正在重建时忽略 vf 属性回调，避免自己触发自己
 local applying = false
 
+-- 最近一次收到 `set` 消息的时刻（mp.get_time()）。预设命令是
+-- `vf set ""; set stages ...; set framegen ...; apply`，链被清空只是切换的第一步，
+-- 属性回调可能晚于这些消息到达；这段时间里不能把叠加状态当成「被清空」处理。
+local last_set_at = 0
+local SET_SWITCH_WINDOW = 3.0
+
 -- 叠加状态 → 生效的层（present 由面板状态决定，不再取决于链上有几个脚本）
 local function stages_of(st)
     local s = ''
@@ -599,6 +605,20 @@ local function refresh_present()
     end
     if st.tfix == '1' then
         present.tfix = { name = 'mix_tfix_aji.vpy', def = ENGINES['mix_tfix_aji.vpy'], script = STACK_SCRIPT }
+    end
+    return present
+end
+
+-- 链上没有叠加脚本时，present 以链上的单层脚本为准（叠加状态不动）。
+-- 单层预设（Dlss/XeSS-FG/VFG/FSR4）是直接 `vf set` 上链的，面板只跟随它，
+-- 既不按落盘的叠加状态重建，也不把它的参数写回叠加桶。
+local function present_from_chain(found)
+    present = {}
+    for _, e in ipairs(found) do
+        local layer = e.def and e.def.layer
+        if layer and layer ~= 'stack' then
+            present[layer] = { name = e.name, def = e.def, script = e.script }
+        end
     end
     return present
 end
@@ -661,11 +681,30 @@ local function apply(silent)
     -- 设置变了，旧报告不再对应当前选择；等 vpy 重建后写新报告
     remote = nil
 
-    refresh_present()
+    local list, found = scan_chain()
+    local stack_entry = nil
+    for _, e in ipairs(found) do
+        if file_matches(e.script, STACK_SCRIPT) then stack_entry = e break end
+    end
+
     local st = ensure_bucket(STACK_KEY)
     local stages = stages_of(st)
 
-    local list, found = scan_chain()
+    -- 叠加层关着、链上也没有叠加脚本：链归单层预设与用户的 vf 命令管。
+    -- 这里不改链也不改 present 的层（只按链刷新），否则在单层滤镜运行时
+    -- 动一下面板参数（倍数/阈值等）就会把它删掉，用户看到的是「补帧突然没了」。
+    if stages == '' and not stack_entry then
+        present_from_chain(found)
+        save_state()
+        if refresh_stats then refresh_stats() end
+        if not silent then
+            mp.osd_message(('参数已保存（未启用叠加层，链保持原样）：%s'):format(describe()), 3)
+        end
+        return false
+    end
+
+    refresh_present()
+
     local by_index = {}
     local ours = {}
     for _, e in ipairs(found) do
@@ -1212,9 +1251,24 @@ function queue_apply(delay)
 end
 
 mp.register_script_message('set', function(key, value)
+    -- 记下切换窗口的起点：同一条预设命令后面紧跟的 apply 不能被当成「被清空」
+    last_set_at = mp.get_time()
     if set_by_key(tostring(key):gsub('^global%.', ''), tostring(value)) then
         queue_apply()
     end
+end)
+
+-- 「VS 滤镜 > 清空」的配套消息：清空命令已经清掉链，这里把面板状态一起清掉，
+-- 否则下一次 apply（改参数/重新打开面板）会按残留的叠加状态把 MIX_AJI 加回来。
+mp.register_script_message('reset', function()
+    last_set_at = 0
+    local st = ensure_bucket(STACK_KEY)
+    st.framegen, st.upscale, st.tfix = 'off', '0', '0'
+    remote = nil
+    present = {}
+    save_state()
+    if refresh_stats then refresh_stats() end
+    msg.verbose('已清空叠加状态')
 end)
 
 mp.register_script_message('apply', function()
@@ -1290,7 +1344,19 @@ mp.observe_property('vf', 'none', function()
         adopt_ud(B.parse_user_data(stack_entry.filter.params['user-data'] or '') or {})
         save_state()
     else
-        refresh_present()
+        -- 链上没有叠加脚本：以链为准。
+        -- 不能按落盘的叠加状态重建：`vf clr ""`（VS 滤镜 > 清空）清掉链后，
+        -- 上一次的叠加状态还在，观察器会立刻把 MIX_AJI 加回来，用户看到的是
+        -- 「清空无效」；同理，先点过 aji 预设再点单层预设（Dlss/VFG/FSR4 等），
+        -- 单层滤镜也会被同一条重建覆盖掉，表现为「补帧不生效且日志没有报错」。
+        present_from_chain(found)
+        -- 预设切换的第一步是 `vf set ""`，它的属性回调可能晚于 `set stages ...`
+        -- 消息到达；这个窗口里叠加状态还是新的，不能当成「用户清空了」。
+        if mp.get_time() - last_set_at > SET_SWITCH_WINDOW then
+            local st = ensure_bucket(STACK_KEY)
+            st.framegen, st.upscale, st.tfix = 'off', '0', '0'
+            save_state()
+        end
     end
 
     start_watch()
@@ -1321,14 +1387,16 @@ mp.observe_property('vf', 'none', function()
         end
     end
 
-    -- 链的形态与状态不一致（刚点完预设 / 旧的单层脚本）：按状态重建一次。
+    -- 链的形态与状态不一致：按状态重建一次。
+    -- 只在链上确实有叠加条目时比较；链上只有单层脚本（或已被清空）时以链为准，
+    -- 否则「清空」和切到单层预设都会被立刻按叠加状态覆盖回去。
     -- 只比 stages 与补帧引擎，参数差异不触发重建，免得点个预设就重启一次引擎。
     local st = ensure_bucket(STACK_KEY)
     local stages = stages_of(st)
     local chain_ud = stack_entry and B.parse_user_data(stack_entry.filter.params['user-data'] or '') or {}
     local chain_stages = tostring(chain_ud.stages or '')
-    local dirty = legacy > 0 or chain_stages ~= stages
-    if stages:find('f', 1, true) and tostring(chain_ud.framegen or '') ~= st.framegen then
+    local dirty = stack_entry ~= nil and chain_stages ~= stages
+    if dirty and stages:find('f', 1, true) and tostring(chain_ud.framegen or '') ~= st.framegen then
         dirty = true
     end
     if dirty then
