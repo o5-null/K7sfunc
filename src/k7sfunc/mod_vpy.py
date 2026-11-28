@@ -102,7 +102,7 @@ _FRAMEGEN_VALUE_SPECS = {
 	"multi" : (int, None, None),
 	"mode" : (int, 0, 2),
 	"scene" : (float, 0.0, 1.0),
-	"duplicate" : (float, 0.0, 0.05),
+	"duplicate" : (float, 0.0, 1.0),
 	"force8bit" : (bool, None, None),
 	"camera" : (int, 0, None),
 	"pre_h" : (int, 0, None),
@@ -607,6 +607,7 @@ def FRAMEGEN_VPY(
 	multi : int = 2,
 	mode : int = 1,
 	scene : float = 0.12,
+	# 0–1；1.0 = 全部判重复（跳过测量与引擎，只做帧率扩展），0 = 关闭检测
 	duplicate : float = 0.005,
 	force8bit : bool = False,
 	camera : int = 0,

@@ -192,6 +192,41 @@ FPS_CTRL(input=?, fps_in=23.976, fps_max=32.0, fps_out=None, fps_ret=False)
 
 ***
 
+## 补帧前处理
+
+***
+
+### DEDUP
+
+```python
+DEDUP(input=?, threshold=0.005, mode=1, sample_step=4, log=False)
+```
+
+删除重复帧，用于补帧前的预处理（一拍二 / 一拍三 / 混切源）。
+
+光流与 AI 补帧都靠"相邻两帧的位移"预测中间帧：一拍二源（`A A B B`）里 `(A,A)` 位移为 0、
+`(A,B)` 一次走完全部位移，补出来的帧就是"停一半、冲一半"。删掉重复帧只剩 `(A,B)` 后，
+位移铺满整段，节奏才平滑。再把 <kbd>multi</kbd> 提上去，就能得到等距的中间帧。
+
+判重口径与 [DLSSG_NV](#dlssg_nv) 的 <kbd>duplicate_threshold</kbd> 一致（`sample_step=4` 点采样，
+取采样网格上的亮度最大绝对差），阈值可以直接照抄。上游标了 `_SceneChangeNext` 的边界一律不算重复。
+
+||||
+|:---|:---|:---|
+| <kbd>threshold</kbd> | 浮点 | 判重阈值（`0`~`1` 亮度尺度），默认 `0.005`（8bit 约 1.3 个码值，10bit 两个码值约 `0.027`），`1.0` 为全部判重复 |
+| <kbd>mode</kbd> | `1`\|`2` | `1`：按保留比例缩放帧率（`24 × 4/8 = 12`），总时长不变，接补帧插件用这个；`2`：帧率不动，逐帧写 `_DurationNum`/`_DurationDen`（VFR） |
+| <kbd>sample_step</kbd> | 整数 | 亮度采样步长，默认 `4`；调大更快、更抗噪 |
+| <kbd>log</kbd> | `True`\|`False` | 是否向 stderr 打印逐帧判重结果 |
+
+> [!NOTE]
+> 判重要先完整解码一遍，输出时再解码一遍，离线转码的解码时间约翻倍；判重本身只在小图上做
+> 一次减法，实测占比 `0.1%`。
+> 输出帧数少于输入，**不能**用在 mpv 的 `vf=vapoursynth` 链路里（输入长度未知、按绝对帧号请求，
+> 删帧会让请求错位），调用会直接报错。播放时的等效行为是插件的 <kbd>duplicate_threshold</kbd>
+> （整组复制、保时长但不铺运动）。
+
+***
+
 ## 超分
 
 ***

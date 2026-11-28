@@ -8,6 +8,7 @@ from ._internal import vs_t_dft, LooseVersion
 from .mod_helper import *
 from .mod_fmt import *
 from .mod_scale import *
+from .mod_dedup import *
 from .mod_memc import *
 from .mod_dbdn import *
 from .mod_etc import *
@@ -15,7 +16,7 @@ from .mod_mix import *
 from .mod_playkit import *
 from .mod_vpy import *
 
-from . import mod_helper, mod_fmt, mod_scale, mod_memc, mod_dbdn, mod_mix, mod_etc, mod_playkit, mod_vpy
+from . import mod_helper, mod_fmt, mod_scale, mod_dedup, mod_memc, mod_dbdn, mod_mix, mod_etc, mod_playkit, mod_vpy
 
 __all__ = (
 	[
@@ -26,6 +27,7 @@ __all__ = (
 	+ mod_helper.__all__
 	+ mod_fmt.__all__
 	+ mod_scale.__all__
+	+ mod_dedup.__all__
 	+ mod_memc.__all__
 	+ mod_dbdn.__all__
 	+ mod_mix.__all__
