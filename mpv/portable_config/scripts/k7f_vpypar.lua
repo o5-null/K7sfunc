@@ -111,7 +111,7 @@ local LAYER_ORDER = { framegen = 1, upscale = 2, tfix = 3 }
 local LAYER_TITLES = { framegen = '插帧', upscale = '超分', tfix = '时序' }
 
 -- 倍数的候选档位：只有一档的引擎（XeSS-FG / FSR4）标注“固定”，
--- 原先前端一律给 2-6，选大了要靠后端钳制，OSD 上会显示成“设置 5× / 实际 2×”
+-- 原先前端一律给 2-8，选大了要靠后端钳制，OSD 上会显示成“设置 5× / 实际 2×”
 local function multi_choices(list)
     local out = {}
     for _, n in ipairs(list) do
@@ -148,7 +148,7 @@ local ENGINES = {
     ['memc_vfg_nv.vpy'] = {
         title = 'VFG', engine = 'vvfg', layer = 'framegen',
         script = '~~/vs/MEMC_VFG_NV.vpy',
-        multi = { 2, 3, 4, 5, 6 }, default_multi = '2',
+        multi = { 2, 3, 4, 5, 6, 7, 8 }, default_multi = '2',
         mode = true,
     },
     ['memc_fsr4.vpy'] = {

@@ -64,13 +64,13 @@ local B = load_bridge()
 -- 状态文件：与 k7f_vpypar 的 ~~/_cache/ 一致，不进仓库、不随包分发
 local STATE_FILE = '~~/_cache/k7f_multi.json'
 
-local MIN_MULTI, MAX_MULTI = 2, 6
+local MIN_MULTI, MAX_MULTI = 2, 8
 
 -- 每个 vpy 能吃多少倍。表里没有的按 MAX_MULTI 处理：vpy 不认 multi 时只是多一个
 -- 被忽略的 user-data 键，无害；以后哪个脚本开始认 multi，这里补一行上限即可。
 local CAPS = {
 	['MEMC_DLSSG_NV.vpy'] = 6,
-	['MEMC_VFG_NV.vpy'] = 6,
+	['MEMC_VFG_NV.vpy'] = 8,
 	-- 引擎 sm86 的多帧生成（≥3×）有索引配对 bug，会直接结束进程
 	['MEMC_XESSFG_NV.vpy'] = 2,
 	-- FSR4 引擎只内插一对相邻帧的中点

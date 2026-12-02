@@ -24,7 +24,7 @@ from ._internal import (
 FRAMEGEN_ENGINES = {
 	"vdlssg" : {"name" : "DLSS-G", "multi" : [2, 3, 4, 5, 6]},
 	"vxessfg" : {"name" : "XeSS-FG", "multi" : [2]},
-	"vvfg" : {"name" : "VFG", "multi" : [2, 3, 4, 5, 6]},
+	"vvfg" : {"name" : "VFG", "multi" : [2, 3, 4, 5, 6, 7, 8]},
 	"vfsr4" : {"name" : "FSR4", "multi" : [2]},
 	# 这里只登记倍率范围，给 mod_vpy 的参数解析用；aji 不走 FRAMEGEN_HUB
 	# （插件函数是 vsaji.Rife，宿主由 mod_aji.RIFE_AJI 负责）
@@ -166,7 +166,7 @@ def XESSFG_NV(
 
 def VFG_NV(
 	input : vs.VideoNode,
-	multi : typing.Literal[2, 3, 4, 5, 6] = 2,
+	multi : typing.Literal[2, 3, 4, 5, 6, 7, 8] = 2,
 	scene_threshold : float = 0.25,
 	mode : typing.Literal[0, 1, 2] = 1,
 	camera : typing.Literal[0, 1, 2, 3] = 0,

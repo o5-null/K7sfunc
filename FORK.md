@@ -101,7 +101,7 @@ clip.set_output()
 YUV 直通，矩阵按帧属性（`_Matrix` 缺省回退 `_ColorSpace`）、量化范围按 `_Range`（缺省回退 `_ColorRange`）；
 只有 RGB 源才由模块按帧属性矩阵转回 `YUV420P10`（缺省 709）。
 
-- 倍率：`DLSSG_NV` / `VFG_NV` 为 2–6，`XESSFG_NV` 只放行 2（sm86 上 3×/4× 会触发
+- 倍率：`DLSSG_NV` 为 2–6，`VFG_NV` 为 2–8（单 context 连续出帧），`XESSFG_NV` 只放行 2（sm86 上 3×/4× 会触发
   `0xe0d55001` 引擎自杀），`FSR4` 固定 2
 - 切镜与重复帧检测都在插件内部，逐帧一次：
   `scene_threshold`（默认 `0.12`）= 两帧梯度方向直方图（HOG）距离，方向与亮度无关，

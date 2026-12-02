@@ -586,13 +586,16 @@ XESSFG_NV(input=?, multi=2, scene_threshold=0.12, duplicate_threshold=0.005, cam
 > plugins: [vs-framegen](https://github.com/o5-null/vs-framegen)（`vvfg.dll` + `vfg` 引擎包）
 
 ```python
-VFG_NV(input=?, multi=2, scene_threshold=0.12, duplicate_threshold=0.005, camera=0, fps_in=23.976, gpu=None, proxy_dir=None, log=False)
+VFG_NV(input=?, multi=2, mode=1, scene_threshold=0.12, duplicate_threshold=0.005, camera=0, fps_in=23.976, gpu=None, proxy_dir=None, log=False)
 ```
 
 用 NVIDIA Video Frame Generation 生成中间帧，补到固定整数倍。参数含义同 [DLSSG_NV](#dlssg_nv)，区别只有倍率上限与显存代价（<kbd>camera</kbd> 对本引擎无效）。
 
+| <kbd>multi</kbd> | `2`\|`3`\|`4`\|`5`\|`6`\|`7`\|`8` | 帧率倍数，每对相邻帧插 `multi-1` 张 |
+| <kbd>mode</kbd> | `0`\|`1`\|`2` | 模型档位：low / medium（默认）/ high |
+
 > [!NOTE]
-> 每个中间帧要一条独立 CUDA context ，1080p 约 1.4 GB 显存且首次建 lane 需 0.5~0.7 秒；6x 在 10 GB 卡上可行，4K 不可行。
+> 单个 CUDA context 连续出帧：1080p 整套模型约 0.7 GB（medium）/ 1.4 GB（high），首次加载 1.5~2.5 秒（high 0.5~0.7 秒）；2×–8× 在 10 GB 卡上均可行，4K 8× 实占约 1.6 GB，但吞吐受 GPU 限制。
 > 引擎包（NVIDIA Video Effects SDK 运行时）不在公开包里，需自备。
 
 ***
