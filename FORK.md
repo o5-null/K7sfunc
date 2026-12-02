@@ -153,6 +153,12 @@ out.set_output()
   包根 `vs-plugins/` → 脚本旁 `../`、`../../` → 开发树 `vs-dlssg/bin/` 的顺序 `LoadPlugin`。
 - 上行：脚本末尾 `VPY_PUBLISH()` 把实际参数写到同目录 `<脚本名>.k7f.json`（原子替换，
   异常全部吞掉）；`k7f_vpypar.lua` 每 0.5 s 轮询，`status` 消息显示“设置/实际”两行。
+- 失败上报：`FRAMEGEN_VPY` / `AJI_VPY` 入口包了异常上报——构图失败时往 stderr 打
+  `[k7sfunc] ✗ <标题> 初始化失败` 错误块（阶段 / 实际参数 / 原因 / traceback 末几行），
+  并强制写一份 `ok:false` 的 sidecar（`error` / `stage` / `config` / `traceback`，即使调用方
+  传了 `publish=False`）；同一个异常只打一次控制台。前端 `k7f_vpypar.lua` 看到新的失败
+  报告会 `msg.error` 一行并弹一次 OSD（按 `ts`+原因去重），所以不开菜单也能看到。
+  上游插件自身失败也会打 `[<FG_NS>] error: …` / `[vsaji] error: …`（见各自仓库）。
 - 前端多引擎：`k7f_vpypar.lua` 按 `vf` 链里 `vapoursynth` 的 `params.file` 文件名认引擎
   （`MEMC_DLSSG_NV.vpy` / `MEMC_XESSFG_NV.vpy` / `MEMC_VFG_NV.vpy` / `MEMC_FSR4.vpy`），
   没有任何 vpy 在链上时用 `script-opts k7f_vpypar-script` 兜底（默认 DLSSG）。
@@ -170,7 +176,7 @@ out.set_output()
 - 认领：按 `params.file` 匹配而不看标签，所以菜单里 `vf set vapoursynth="~~/vs/..."` 挂出的
   无标签滤镜也会被接管；重建后统一带 `label`，其它滤镜条目与顺序保持不变。
 - 代价：上行只是状态快照，最多 0.5 s 延迟；改参仍然要重建滤镜、重新初始化引擎。
-- `MEMC_RIFE_AJI.vpy` 与 `k7f_playkit.lua` 生成的临时脚本暂未接 `VPY_PUBLISH()`。
+- `k7f_playkit.lua` 生成的临时脚本未接 `VPY_PUBLISH()`（失败上报仍然生效）。
 
 接口与排错详见 `docs/vpy-bridge.md`（src 仓库）。
 

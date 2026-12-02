@@ -832,10 +832,26 @@ local function start_watch()
     end
     watch_script = target_script()
 
+    -- 失败报告的签名：同一次失败只弹一次 OSD（重建时会写新的 ts）
+    local last_fail = nil
+
     watcher = B.watch_status(watch_script, o.status_interval, function(data)
         -- 看的是主层的报告；层切换后旧文件的变化不算数
         if watch_script ~= target_script() then return end
         remote = data
+
+        -- 初始化失败必须主动提示：只显示“⚠ 初始化失败”还不够，
+        -- 用户不看菜单和控制台就不知道补帧/超分为什么没起来
+        if data and data.ok == false then
+            local why = tostring(data.error or data.note or '未知原因')
+            local sig = ('%s|%s'):format(tostring(data.ts), why)
+            if sig ~= last_fail then
+                last_fail = sig
+                mp.msg.error(('vpy %s 初始化失败（阶段 %s）：%s'):format(
+                    tostring(data.title or watch_script), tostring(data.stage or '?'), why))
+                mp.osd_message(('vpy 初始化失败：%s（详见控制台）'):format(why), 8)
+            end
+        end
 
         -- 只在刚重建后主动回显一次“实际参数”；平时不打扰，避免 seek 后反复弹
         if data and os.time() - applied_at <= APPLY_REPORT_WINDOW then

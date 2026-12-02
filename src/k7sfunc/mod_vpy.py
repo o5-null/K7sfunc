@@ -14,10 +14,13 @@
 本模块不抛"参数非法"以外的异常：上行报告写失败只影响 OSD，不能打断播放。
 """
 
+import contextvars
+import functools
 import json
 import os
 import sys
 import time
+import traceback
 import typing
 
 import vapoursynth as vs
@@ -35,6 +38,7 @@ __all__ = [
 	"VPY_CLIP_INFO",
 	"VPY_PLUGIN_INFO",
 	"VPY_PUBLISH",
+	"VPY_FAIL",
 	"VPY_LOAD_PLUGIN",
 	"FRAMEGEN_VPY",
 	"AJI_VPY",
@@ -129,6 +133,142 @@ def _warn(message : str) -> None :
 		return
 	_warned.add(message)
 	print(f"[vpy] {message}", flush=True)
+
+
+##################################################
+## 失败上报：# 异常 → 控制台错误块 + ok=false 报告
+##################################################
+
+## 一次 vpy 调用的上下文（由 `_report_errors` 写入）：运行中记录走到哪个阶段，
+## 失败时用来拼报告。用 contextvar 而不是全局量：多条 vpy 求值互不串台。
+_CURRENT_CALL = contextvars.ContextVar("k7sfunc_vpy_call", default = None)
+
+## traceback 只留最后几行：mpv 控制台里够定位到用户脚本与失败阶段
+_TRACE_LINES = 8
+
+
+class _CallStage :
+	"""一次 FRAMEGEN_VPY / AJI_VPY 的运行上下文：标题、阶段、实际参数。"""
+
+	def __init__(self, script_file, title, engine) :
+		self.script_file = script_file
+		self.title = title or engine or "vpy"
+		self.engine = engine
+		self.stage = "resolve"
+		self.values = None
+
+	def mark(self, stage : str) -> None :
+		self.stage = stage
+
+
+def _stage_mark(stage : str) -> None :
+	"""记录当前阶段：只在受保护的调用里有效，脚本手工调用时静默。"""
+
+	call = _CURRENT_CALL.get()
+	if call is not None :
+		call.stage = stage
+
+
+def _bind_values(values : dict) -> None :
+	"""把解析后的参数挂到上下文：失败报告里要能看见用户到底选了什么。"""
+
+	call = _CURRENT_CALL.get()
+	if call is not None :
+		call.values = values
+
+
+def _exception_text(exc : BaseException) -> str :
+	message = str(exc).strip()
+	return message or type(exc).__name__
+
+
+def _trace_tail(exc : BaseException) -> str :
+	"""异常栈的最后几行：保留文件/行/函数与异常本身，省掉源码上下文。"""
+
+	lines = [line.rstrip() for line in traceback.format_exception(
+		type(exc), exc, exc.__traceback__) if line.strip()]
+	return "\n".join(lines[-_TRACE_LINES :])
+
+
+def _format_values(values : dict) -> str :
+	"""一行参数摘要：跳过空值与关掉的开关，避免半屏 None/False。"""
+
+	return " · ".join(
+		f"{key}={value}" for key, value in values.items()
+		if value not in (None, "", False)
+	)
+
+
+def VPY_FAIL(script_file, *, title = None, engine = None, stage = None, exc = None,
+		values = None) -> str :
+	"""上报一次构图失败：stderr 错误块（控制台可见）+ `ok=false` 的 sidecar（OSD 可见）。
+
+	同一个异常只打一次控制台（`_k7f_reported` 标记），sidecar 每次刷新成最新状态；
+	返回错误文本，调用方可以原样再 raise。写侧车失败不影响异常继续传播。
+	"""
+
+	message = _exception_text(exc) if exc is not None else "未知错误"
+	title = title or engine or "vpy"
+	stage = stage or "构建"
+
+	reported = bool(getattr(exc, "_k7f_reported", False))
+	if not reported :
+		if exc is not None :
+			try :
+				exc._k7f_reported = True
+			except Exception :
+				pass
+		print(f"[k7sfunc] ✗ {title}（{engine or '?'}）初始化失败：{message}", file=sys.stderr)
+		print(f"[k7sfunc]   阶段：{stage}", file=sys.stderr)
+		if values :
+			print(f"[k7sfunc]   参数：{_format_values(values)}", file=sys.stderr)
+		if exc is not None :
+			for line in _trace_tail(exc).splitlines() :
+				print(f"[k7sfunc]   {line}", file=sys.stderr)
+		sys.stderr.flush()
+
+	if script_file :
+		extra = {"stage" : stage, "error" : message}
+		if exc is not None :
+			extra["traceback"] = _trace_tail(exc)
+		if values :
+			# 放到 config 而不是 params：params 会被 VPY_PUBLISH 自动拼成 OSD 摘要，
+			# 失败时 OSD 需要的是原因，不是一长串参数
+			extra["config"] = dict(values)
+
+		VPY_PUBLISH(
+			script_file,
+			title=title,
+			engine=engine,
+			ok=False,
+			note=f"{stage} 阶段失败",
+			**extra,
+		)
+
+	return message
+
+
+def _report_errors(fn) :
+	"""包住 vpy 入口：异常时先上报（控制台 + sidecar），再原样抛给 VapourSynth。"""
+
+	@functools.wraps(fn)
+	def wrapper(*args, **kwargs) :
+		script_file = kwargs.get("script_file") or (args[1] if len(args) > 1 else None)
+		engine = kwargs.get("engine")
+		call = _CallStage(script_file, _FRAMEGEN_TITLES.get(engine) or engine, engine)
+		token = _CURRENT_CALL.set(call)
+		try :
+			return fn(*args, **kwargs)
+		except (KeyboardInterrupt, SystemExit) :
+			raise
+		except Exception as exc :
+			VPY_FAIL(script_file, title=call.title, engine=engine,
+					 stage=call.stage, exc=exc, values=call.values)
+			raise
+		finally :
+			_CURRENT_CALL.reset(token)
+
+	return wrapper
 
 
 ##################################################
@@ -578,6 +718,8 @@ def _framegen_call(core, engine : str, src : vs.VideoNode, args : dict) :
 	except vs.Error as exc :
 		if "duplicate_threshold" not in args or "duplicate_threshold" not in str(exc) :
 			raise
+		# 老插件不认这个参数：去掉重试，并说清楚为什么面板上的阈值没生效
+		_warn(f"{engine} 插件不认 duplicate_threshold，已去掉该参数重建（重复帧阈值不生效）")
 		rest = dict(args)
 		del rest["duplicate_threshold"]
 		return fn(src, **rest)
@@ -597,6 +739,7 @@ def _warn_unsupported(engine : str, plugin_info : dict, dropped : list) -> None 
 		  file=sys.stderr)
 
 
+@_report_errors
 def FRAMEGEN_VPY(
 	input : vs.VideoNode,
 	script_file,
@@ -656,6 +799,8 @@ def FRAMEGEN_VPY(
 	# aji 的缺省档：没写就用 4.14，与旧脚本一致
 	if engine == "vaji" and not values.get("model") :
 		values["model"] = "4.14"
+	_bind_values(values)
+	_stage_mark("resolve")
 
 	# 埋点：log 往 stderr 打、stats 往 JSON 写（OSD 常驻行用）；两者都关时什么都不建
 	debug = bool(values["log"])
@@ -674,6 +819,7 @@ def FRAMEGEN_VPY(
 	if stages :
 		stages.mark("resize")
 
+	_stage_mark("load")
 	plugin_path = None
 	if engine != "vaji" :
 		plugin_path = VPY_LOAD_PLUGIN(engine, script_file, _FRAMEGEN_SCRIPT_LABELS[engine])
@@ -682,6 +828,7 @@ def FRAMEGEN_VPY(
 	if stages :
 		stages.mark("load")
 
+	_stage_mark("prep")
 	## 插件直接吃平面 YUV，省掉进出两趟全分辨率转换；RGB 只把 8/16bit 提到 RGBS
 	yuv_in = clip.format.color_family != vs.RGB
 	if yuv_in :
@@ -718,6 +865,7 @@ def FRAMEGEN_VPY(
 		args = {key : value for key, value in args.items() if key in declared}
 
 	# 建节点包含引擎/代理初始化与首帧预热，是构图耗时的大头
+	_stage_mark("framegen")
 	if engine == "vaji" :
 		# aji 不走 vs-framegen 的 FrameGen：conf/模型/后端都在 mod_aji 里拼。
 		# 切镜走 aji 自己的阈值检测（sc_mode=0）；阈值 0 视为关闭，给 1.0。
@@ -753,12 +901,14 @@ def FRAMEGEN_VPY(
 	if stages :
 		stages.mark("fps")
 
+	_stage_mark("publish")
 	if publish :
 		_publish_framegen(script_file, engine, values, fps, input, out, plugin_info=plugin_info)
 	if stages :
 		stages.mark("publish")
 
 	if stages :
+		_stage_mark("probe")
 		if debug :
 			_vpy_debug.dbg(_debug_config(engine, values, fps, input, out, plugin_info))
 		# 逐帧探针：请求/就绪时间、单帧延迟、在飞帧数、线程号（见 _vpy_debug）
@@ -964,6 +1114,7 @@ def _resolve_aji_values(engine : str, user_data, literal : dict) -> dict :
 
 	return values
 
+@_report_errors
 def AJI_VPY(
 	input : vs.VideoNode,
 	script_file,
@@ -1013,10 +1164,13 @@ def AJI_VPY(
 
 	debug = bool(values["log"])
 	stats_on = bool(values["stats"])
+	_bind_values(values)
+	_stage_mark("resolve")
 	stages = _vpy_debug.Stages() if (debug or stats_on) else None
 	if stages :
 		stages.mark("resolve")
 
+	_stage_mark("load")
 	_aji_load_plugin()
 	if stages :
 		stages.mark("load")
@@ -1029,6 +1183,7 @@ def AJI_VPY(
 	# 显卡序号：面板的 auto 交给插件默认卡
 	device = values["gpu"] if values["gpu"] is not None else 0
 
+	_stage_mark("aji")
 	if engine == "vaji_upscale" :
 		out = UPSCALE_AJI(
 			input=input,
@@ -1048,12 +1203,14 @@ def AJI_VPY(
 	if stages :
 		stages.mark("aji")
 
+	_stage_mark("publish")
 	if publish :
 		_publish_aji(script_file, engine, values, input, out, plugin_info=plugin_info)
 	if stages :
 		stages.mark("publish")
 
 	if stages :
+		_stage_mark("probe")
 		if debug :
 			in_info = VPY_CLIP_INFO(input) or {}
 			out_info = VPY_CLIP_INFO(out) or {}

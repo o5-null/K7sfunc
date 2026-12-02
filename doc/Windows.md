@@ -103,6 +103,28 @@ step03.set_output()                                                        # 行
 
 更多示例（如果你不具备相关知识或不熟悉上文，则不建议）参考 [仓库内的vpy脚本](https://github.com/hooke007/mpv_PlayKit/tree/main/portable_config/vs)  
 
+### 1.2. 出错时看哪里
+
+vpy 构图失败时，k7sfunc 会把原因写成带 `[k7sfunc]` 前缀的错误块打到控制台（stderr），例如：
+
+```
+[k7sfunc] ✗ RIFE-AJI（vaji）初始化失败：模块 RIFE_AJI 所请求的模型缺失: …\aji\rife\rife_v4.99.onnx
+[k7sfunc]   阶段：framegen
+[k7sfunc]   参数：multi=2 · scene=0.15 · model=4.99 · backend=auto
+[k7sfunc]   Traceback (most recent call last):
+[k7sfunc]     File "...\mod_vpy.py", line 873, in FRAMEGEN_VPY
+…
+```
+
+同时写一份 `ok:false` 的上行报告 `<脚本名>.k7f.json`（含 `error` / `stage` / `config`），mpv 侧
+`k7f_vpypar` 会据此弹一次 OSD 提示，菜单里的「实际：…」也会显示原因。上游插件自己的失败
+同样在这块控制台输出里，格式是 `[vdlssg] error: …` / `[vxessfg] error: …` / `[vvfg] error: …` /
+`[vfsr4] error: …` / `[vsaji] error: …`。
+
+`阶段` 说明卡在哪一步：`resolve` 参数解析、`load` 加载插件、`framegen` / `aji` 建引擎、
+`publish` 写报告。缺模型/缺运行库时错误文本直接带路径；引擎层面的失败则上一行就是插件的
+`error:` 原文（驱动、显存、SDK 版本之类）。
+
 # 2. 模块说明
 
 - _带 `_NV` 后缀的模块为nvidia RTX显卡专用。_

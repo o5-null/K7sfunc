@@ -46,15 +46,19 @@ _ud = k7f.VPY_PARSE_USER_DATA(globals().get("user_data"))
 stages = str(_ud.get("stages", Stages)).lower()
 framegen = str(_ud.get("framegen", Framegen)).strip().lower()
 
-for _ch in stages :
-	if _ch not in "fut" :
-		raise vs.Error(f"MIX_AJI: stages 只接受 f/u/t 的组合，收到 {stages!r}")
-
 # 关掉补帧时即使 stages 里有 f 也跳过（面板把“关”写成 framegen=off）
-if framegen in ("off", "none", "", "0") :
-	stages = stages.replace("f", "")
-if "f" in stages and not framegen :
-	raise vs.Error("MIX_AJI: stages 里有 f，但 framegen 是空的")
+# 层/引擎写错属于用户配置错误：走统一失败上报（控制台错误块 + sidecar），再原样抛出
+try :
+	for _ch in stages :
+		if _ch not in "fut" :
+			raise vs.Error(f"MIX_AJI: stages 只接受 f/u/t 的组合，收到 {stages!r}")
+	if framegen in ("off", "none", "", "0") :
+		stages = stages.replace("f", "")
+	if "f" in stages and not framegen :
+		raise vs.Error("MIX_AJI: stages 里有 f，但 framegen 是空的")
+except Exception as _exc :
+	k7f.VPY_FAIL(__file__, title="MIX-AJI", engine="stack", stage="stages", exc=_exc)
+	raise
 
 out = video_in
 last = stages[-1:] if stages else ""

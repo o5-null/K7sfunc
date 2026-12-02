@@ -251,6 +251,11 @@ function M.format_status(data, fallback_title, hide_title)
 		parts[#parts + 1] = '⚠ 初始化失败'
 	end
 
+	if data.ok == false and data.error and data.error ~= '' then
+		-- 原因单独一段：菜单里的“实际：…”要能直接看到失败原因
+		parts[#parts + 1] = tostring(data.error)
+	end
+
 	if data.summary and data.summary ~= '' then
 		parts[#parts + 1] = tostring(data.summary)
 	end
