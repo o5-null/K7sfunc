@@ -87,6 +87,9 @@ local NATIVE_DEFAULT = 2
 
 -- 当前设定；nil = 不干预，各脚本用自己的默认值
 local multi = nil
+-- 原生滤镜的日志开关：nil = 不注入（用 vf_playkit 默认 1），0 = 静默，1 = 详细。
+-- 只对 playkit 滤镜有意义；vpy 预设不读这个键。
+local log = nil
 -- 我们自己正在写 vf：观察者要忽略这次变化，避免反复重建
 local applying = false
 
@@ -108,6 +111,10 @@ local function load_state()
 		-- 文件在、但读不出来：别静默退回默认倍速，不然“设了 5 倍却是 3 倍”查不到原因
 		msg.warn(('倍数设置文件无法读取，已按默认处理：%s（%s）'):format(tostring(path), tostring(err)))
 	end
+	local lv = data and tonumber(data.log)
+	if lv == 0 or lv == 1 then
+		log = lv
+	end
 end
 
 local function save_state()
@@ -118,7 +125,7 @@ local function save_state()
 	end
 
 	-- 没有设定 = 删掉记录，下次启动回到各脚本默认
-	if not multi then
+	if not multi and log == nil then
 		local fh = io.open(path, 'r')
 		if not fh then
 			return
@@ -131,7 +138,14 @@ local function save_state()
 		return
 	end
 
-	local ok, err = B.write_json(path, { multi = multi })
+	local payload = {}
+	if multi then
+		payload.multi = multi
+	end
+	if log ~= nil then
+		payload.log = log
+	end
+	local ok, err = B.write_json(path, payload)
 	if not ok then
 		msg.warn('写不进状态文件 ' .. path .. ': ' .. tostring(err))
 	end
@@ -199,6 +213,16 @@ local function rewrite(chain)
 					params.multi = value
 					changed = true
 				end
+				-- log 是可选键：没设过就保持滤镜自己的默认（1），设过才写/删。
+				if log == nil then
+					if params.log ~= nil then
+						params.log = nil
+						changed = true
+					end
+				elseif tonumber(params.log) ~= log then
+					params.log = log
+					changed = true
+				end
 			end
 		end
 	end
@@ -250,10 +274,18 @@ end
 
 -- vpy 报回来的实际倍数（上行 sidecar）用来在 OSD 里显示“实际”值
 local function describe()
+	local text
 	if not multi then
-		return ('倍数：不指定（vpy 用各自默认，原生滤镜 %d×）'):format(NATIVE_DEFAULT)
+		text = ('倍数：不指定（vpy 用各自默认，原生滤镜 %d×）'):format(NATIVE_DEFAULT)
+	else
+		text = ('倍数：%d×（已保存）'):format(multi)
 	end
-	return ('倍数：%d×（已保存）'):format(multi)
+	if log == 0 then
+		text = text .. '，原生日志：静默'
+	elseif log == 1 then
+		text = text .. '，原生日志：详细'
+	end
+	return text
 end
 
 mp.register_script_message('set', function(text)
@@ -280,6 +312,24 @@ mp.register_script_message('status', function()
 	mp.osd_message(describe(), 3)
 end)
 
+-- 原生滤镜的日志开关：0 = 静默（引擎完全不打印），1 = 详细，clear = 跟随滤镜默认。
+-- 与倍数一样落盘，并对当前滤镜链立即生效（会重建一次 playkit 滤镜）。
+mp.register_script_message('log', function(text)
+	if text == 'clear' or text == '' then
+		log = nil
+	else
+		local value = tonumber(text)
+		if value ~= 0 and value ~= 1 then
+			mp.osd_message('原生日志：无效参数 ' .. tostring(text), 2)
+			return
+		end
+		log = value
+	end
+	save_state()
+	apply_now()
+	mp.osd_message(describe(), 2)
+end)
+
 -- 原生滤镜的套用：菜单命令把 vf 规格（playkit:param=value:…）发过来，这里连同当前
 -- 倍数一次写进 `vf set`，所以引擎只初始化一次。规格里不带 multi（带了也以这里为准）。
 mp.register_script_message('native', function(spec)
@@ -289,13 +339,14 @@ mp.register_script_message('native', function(spec)
 	end
 
 	local value = math.min(multi or NATIVE_DEFAULT, PLAYKIT_CAP)
+	local suffix = log ~= nil and (':log=%d'):format(log) or ''
 	local name, rest = spec:match('^([^:]+):(.+)$')
 	local with_multi
 	if name then
-		with_multi = ('%s:multi=%d:%s'):format(name, value, rest)
+		with_multi = ('%s:multi=%d%s:%s'):format(name, value, suffix, rest)
 	else
 		-- 只有一个滤镜名，没有参数
-		with_multi = ('%s:multi=%d'):format(spec, value)
+		with_multi = ('%s:multi=%d%s'):format(spec, value, suffix)
 	end
 
 	-- 与 push() 同样的守卫：观察者不要把我们这次的写入再套一遍
@@ -313,7 +364,7 @@ end)
 -- 预设套用时补上同一个值：menu.conf / 键位都是 `vf set vapoursynth=…`，
 -- 命令本身不带倍数，由这里统一注入
 mp.observe_property('vf', 'native', function(_, chain)
-	if applying or not multi or type(chain) ~= 'table' then
+	if applying or (not multi and log == nil) or type(chain) ~= 'table' then
 		return
 	end
 	if rewrite(chain) then
@@ -324,4 +375,7 @@ end)
 load_state()
 if multi then
 	msg.info(('启动时恢复倍数设定 %d×'):format(multi))
+end
+if log ~= nil then
+	msg.info(('启动时恢复原生日志设定 log=%d'):format(log))
 end
