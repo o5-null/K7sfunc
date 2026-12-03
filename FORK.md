@@ -20,7 +20,7 @@ mpv-playkit 不再从 PyPI 装 `k7sfunc`，而是按 commit 钉住本 fork 的�
 | 文件 | 性质 |
 | --- | --- |
 | `src/k7sfunc/mod_playkit.py` | 新增：预设层，把上游算子组合成开箱即用的滤镜链 |
-| `src/k7sfunc/mod_framegen.py` | 仅追加：新增帧生成补帧 `DLSSG_NV` / `XESSFG_NV` / `VFG_NV` / `FSR4` 与公用 helper `FRAMEGEN_HUB`（上游函数一行未改）；另把 NV 模块的 `core.trt` 依赖改为走 `_check_trt` / `_trt_backend` |
+| `src/k7sfunc/mod_framegen.py` | 仅追加：新增帧生成补帧 `DLSSG_NV` / `XESSFG_NV` / `VFG_NV` / `FSR4` / `ANR` 与公用 helper `FRAMEGEN_HUB`（上游函数一行未改）；另把 NV 模块的 `core.trt` 依赖改为走 `_check_trt` / `_trt_backend` |
 | `src/k7sfunc/mod_scale.py` / `mod_dbdn.py` / `mod_mix.py` | 仅替换 TensorRT 接入点：`_check_plugin(..., "trt")` → `_check_trt`、`core.trt.Version()` → `_trt_plugin_dir`、`BackendV2.TRT(...)` → `_trt_backend(...)`，算法与参数一律未改 |
 | `src/k7sfunc/mod_vpy.py` | 新增：vpy 宿主层，`FRAMEGEN_VPY` 把 user_data/环境变量解析、插件定位、补帧主流程、上行报告收成一次调用（`VPY_LOAD_PLUGIN` 等助手可复用）；`log` 打开时另有构图阶段计时与 `[vpy-debug]` 逐帧探针（见 `_vpy_debug.py`），`stats` 打开时把同一份计时写成 `<脚本>.k7f-stats.json` 供 OSD 行读取 |
 | `src/k7sfunc/_vpy_debug.py` | 新增：调试埋点，只有 `log` 或 `stats` 打开时才执行。`Stages` 记构图各阶段耗时，`attach_frame_probe` 用两层 `std.FrameEval` 逐帧记请求/就绪时刻、单帧延迟、同飞帧数与线程号（排查"VS 是否靠并发掩盖 GPU 等待"）；`stats` 模式下每帧就绪回调把快照交给写盘器（约 0.5s 一次） |
@@ -29,7 +29,7 @@ mpv-playkit 不再从 PyPI 装 `k7sfunc`，而是按 commit 钉住本 fork 的�
 | `src/k7sfunc/__init__.py` | 一行导出 + 版本号改为 `1.9.0+pre.9` |
 | `mpv/portable_config/scripts/k7f_playkit.lua` | 新增：mpv 前端，按配置生成临时 vpy 并挂到 `@PLAYKIT` 滤镜标签 |
 | `mpv/portable_config/script-opts/k7f_playkit.conf` | 新增：前端配置 |
-| `mpv/portable_config/vs/MEMC_*.vpy` | 新增：vs-framegen 的四个补帧脚本（DLSS-G / XeSS-FG / VFG / FSR4）；只留用户选项 + 一次 `k7f.FRAMEGEN_VPY(...)`（约 40 行） |
+| `mpv/portable_config/vs/MEMC_*.vpy` | 新增：vs-framegen 的五个补帧脚本（DLSS-G / XeSS-FG / VFG / FSR4 / ANR）；只留用户选项 + 一次 `k7f.FRAMEGEN_VPY(...)`（约 40 行）；ANR 的引擎包需用户自备 |
 | `mpv/portable_config/scripts/k7f_bridge.lua` | 新增：mpv 侧参数桥（拼 `user-data`、轮询报告、OSD 格式化） |
 | `mpv/portable_config/scripts/k7f_vpypar.lua` | 新增：OSD 调参前端（按滤镜链自动认引擎、参数候选值按引擎给出、改参后原地重建该条 vpy、显示“设置/实际”） |
 | `mpv/portable_config/scripts/k7f_multi.lua` | 新增：倍数统一管理。把当前倍数写进每条 vpy 的 `user-data`；原生滤镜由 `native <vf>:<参数>` 消息一次性建链（倍率跟随倍数，未设定时 2×） |
@@ -95,14 +95,14 @@ clip.set_output()
 
 ## 帧生成补帧（vs-framegen）
 
-`mod_framegen.py` 追加了四个引擎的封装，宿主源码来自 [o5-null/vs-framegen](https://github.com/o5-null/vs-framegen)：
-`DLSSG_NV`(vdlssg) / `XESSFG_NV`(vxessfg) / `VFG_NV`(vvfg) / `FSR4`(vfsr4)。
+`mod_framegen.py` 追加了五个引擎的封装，宿主源码来自 [o5-null/vs-framegen](https://github.com/o5-null/vs-framegen)：
+`DLSSG_NV`(vdlssg) / `XESSFG_NV`(vxessfg) / `VFG_NV`(vvfg) / `FSR4`(vfsr4) / `ANR`(vanr)。
 它们都接受平面 YUV（ 8..16bit）或 `RGBS` 输入，输出回到源格式与真实输出帧率（`fps_in * multi`）。
 YUV 直通，矩阵按帧属性（`_Matrix` 缺省回退 `_ColorSpace`）、量化范围按 `_Range`（缺省回退 `_ColorRange`）；
 只有 RGB 源才由模块按帧属性矩阵转回 `YUV420P10`（缺省 709）。
 
 - 倍率：`DLSSG_NV` 为 2–6，`VFG_NV` 为 2–8（单 context 连续出帧），`XESSFG_NV` 只放行 2（sm86 上 3×/4× 会触发
-  `0xe0d55001` 引擎自杀），`FSR4` 固定 2
+  `0xe0d55001` 引擎自杀），`FSR4` 固定 2，`ANR` 为 2–6（引擎包内 `nr_fg.ini` 的 `max_generated=5`）
 - 切镜与重复帧检测都在插件内部，逐帧一次：
   `scene_threshold`（默认 `0.12`）= 两帧梯度方向直方图（HOG）距离，方向与亮度无关，
   闪光/曝光跳变不误判；`duplicate_threshold`（默认 `0.005`）= 32px 块内亮度最大差，
@@ -114,9 +114,12 @@ YUV 直通，矩阵按帧属性（`_Matrix` 缺省回退 `_ColorSpace`）、量�
   vpy 侧对应 `Mode` 字面量、环境变量 `VVFG_MODE`、`user-data="mode=2"`
 - 单进程只支持一种帧尺寸；同一进程只能初始化一次 NGX（`vdlssg` 与 `vxessfg` 不能同时用）
 - 现成的前端脚本在 `mpv/portable_config/vs/MEMC_*.vpy`，插件与引擎包不在本仓库，
-  由播放器的拓展包提供（`<包根>\vs-plugins\`，引擎包在 `vs-plugins\bin\<引擎>\`）
+  由播放器的拓展包提供（`<包根>\vs-plugins\`，引擎包在 `vs-plugins\bin\<引擎>\`）。
+  `ANR` 是例外：`vanr.dll` 由 vs-framegen 构建发行（0.2.2 的 zip 尚未包含，需下一版发行或本地构建），
+  引擎包（OptiScaler custom provider，无公开再分发许可）只能由用户自备到 `vs-plugins\anr\`，
+  且没有原生 playkit 桥
 
-mpv 端的现成脚本不直接调这四个算子，而是走 `FRAMEGEN_VPY`（见下节）：它对 mpv 的
+mpv 端的现成脚本不直接调这五个算子，而是走 `FRAMEGEN_VPY`（见下节）：它对 mpv 的
 YUV 帧做直通（不再进出 RGBS 两趟全分辨率转换），只有 RGB 源才转回 `YUV420P10`。
 
 模型与 GPU 组件不在本仓库：仍按上游规则从
@@ -160,10 +163,11 @@ out.set_output()
   报告会 `msg.error` 一行并弹一次 OSD（按 `ts`+原因去重），所以不开菜单也能看到。
   上游插件自身失败也会打 `[<FG_NS>] error: …` / `[vsaji] error: …`（见各自仓库）。
 - 前端多引擎：`k7f_vpypar.lua` 按 `vf` 链里 `vapoursynth` 的 `params.file` 文件名认引擎
-  （`MEMC_DLSSG_NV.vpy` / `MEMC_XESSFG_NV.vpy` / `MEMC_VFG_NV.vpy` / `MEMC_FSR4.vpy`），
+  （`MEMC_DLSSG_NV.vpy` / `MEMC_XESSFG_NV.vpy` / `MEMC_VFG_NV.vpy` / `MEMC_FSR4.vpy` / `MEMC_ANR.vpy`），
   没有任何 vpy 在链上时用 `script-opts k7f_vpypar-script` 兜底（默认 DLSSG）。
   候选值与默认值跟各自 vpy 的用户选项对齐：DLSSG 有 `multi/preset`，XeSS-FG 只放行 `multi=2`，
-  VFG 有 `multi/mode`，FSR4 有 `camera`，`scene/duplicate/pre_h/gpu/log/stats` 四个引擎共用。
+  VFG 有 `multi/mode`，FSR4 有 `camera`，ANR 有 `multi/proxy_dir`，
+  `scene/duplicate/pre_h/gpu/log/stats` 各引擎共用。
 - 耗时行：`stats` 打开时 `attach_frame_probe` 的每帧回调把快照交给写盘器，按
   `STATS_INTERVAL`（0.5 s）原子写到同目录 `<脚本名>.k7f-stats.json`，内容为
   `stages`（构图各阶段毫秒 + 合计）与 `live`（frames/avg/p50/p90/pace/fps/inflight/

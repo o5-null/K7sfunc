@@ -26,6 +26,7 @@ mpv 会把它作为全局变量 user_data 注入脚本（默认空串；mpv 每�
     vdlssg  multi scene duplicate preset pre_h device log stats
     vxessfg multi scene duplicate pre_h device log stats
     vvfg    multi mode scene duplicate pre_h device log stats
+    vanr    multi scene duplicate proxy_dir pre_h device log stats   （自备引擎包，2..6×）
     vfsr4   camera scene duplicate pre_h device log stats        （固定 2×，没有 multi）
     vaji    multi scene rife_model ensemble backend pre_h device log stats
     vaji_upscale  upscale_model backend device log stats
@@ -151,6 +152,12 @@ local ENGINES = {
         multi = { 2, 3, 4, 5, 6, 7, 8 }, default_multi = '2',
         mode = true,
     },
+    ['memc_anr.vpy'] = {
+        title = 'ANR', engine = 'vanr', layer = 'framegen',
+        script = '~~/vs/MEMC_ANR.vpy',
+        -- Apex Neural Rendering：2..6×（nr_fg.ini 的 max_generated=5）
+        multi = { 2, 3, 4, 5, 6 }, default_multi = '2',
+    },
     ['memc_fsr4.vpy'] = {
         title = 'FSR4', engine = 'vfsr4', layer = 'framegen',
         script = '~~/vs/MEMC_FSR4.vpy',
@@ -189,11 +196,12 @@ local FRAMEGEN_SCRIPTS = {
     vdlssg  = 'memc_dlssg_nv.vpy',
     vxessfg = 'memc_xessfg_nv.vpy',
     vvfg    = 'memc_vfg_nv.vpy',
+    vanr    = 'memc_anr.vpy',
     vfsr4   = 'memc_fsr4.vpy',
 }
 local FRAMEGEN_CHOICES = {
     { '关', 'off' }, { 'RIFE-AJI', 'vaji' }, { 'DLSSG', 'vdlssg' },
-    { 'XeSS-FG', 'vxessfg' }, { 'VFG', 'vvfg' }, { 'FSR4', 'vfsr4' },
+    { 'XeSS-FG', 'vxessfg' }, { 'VFG', 'vvfg' }, { 'ANR', 'vanr' }, { 'FSR4', 'vfsr4' },
 }
 
 -- 参数表：默认值与各 MEMC_*/MIX_*.vpy 头部的用户选项一致（改默认值要三处一起改：
@@ -294,6 +302,7 @@ local ENGINE_GLOBAL = {
     vdlssg = { multi = 'multi', scene = 'scene', gpu = 'device', log = 'log', stats = 'stats' },
     vxessfg = { multi = 'multi', scene = 'scene', gpu = 'device', log = 'log', stats = 'stats' },
     vvfg = { multi = 'multi', scene = 'scene', gpu = 'device', log = 'log', stats = 'stats' },
+    vanr = { multi = 'multi', scene = 'scene', gpu = 'device', log = 'log', stats = 'stats' },
     vfsr4 = { scene = 'scene', gpu = 'device', log = 'log', stats = 'stats' },
     vaji = {
         multi = 'multi', scene = 'scene', gpu = 'device', log = 'log', stats = 'stats',
@@ -306,7 +315,7 @@ local ENGINE_GLOBAL = {
 -- 全局项列表：名字/默认值/作用层/候选值。choices 与 mod_vpy 的取值集合保持一致。
 local GLOBAL = {
     { key = 'multi', name = '倍数', default = '2', layers = { framegen = true },
-      choices = multi_choices({ 2, 3, 4, 5, 6 }) },
+      choices = multi_choices({ 2, 3, 4, 5, 6, 7, 8 }) },
     { key = 'scene', name = '切镜阈值', default = '0.15', layers = { framegen = true }, choices = scene_choices() },
     { key = 'tfix_scene', name = '时序阈值', default = '0.15', layers = { tfix = true }, choices = scene_choices() },
     { key = 'rife_model', name = 'RIFE 模型', default = '4.14', layers = { framegen = true },

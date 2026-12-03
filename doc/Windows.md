@@ -119,7 +119,7 @@ vpy 构图失败时，k7sfunc 会把原因写成带 `[k7sfunc]` 前缀的错误�
 同时写一份 `ok:false` 的上行报告 `<脚本名>.k7f.json`（含 `error` / `stage` / `config`），mpv 侧
 `k7f_vpypar` 会据此弹一次 OSD 提示，菜单里的「实际：…」也会显示原因。上游插件自己的失败
 同样在这块控制台输出里，格式是 `[vdlssg] error: …` / `[vxessfg] error: …` / `[vvfg] error: …` /
-`[vfsr4] error: …` / `[vsaji] error: …`。
+`[vfsr4] error: …` / `[vanr] error: …` / `[vsaji] error: …`。
 
 `阶段` 说明卡在哪一步：`resolve` 参数解析、`load` 加载插件、`framegen` / `aji` 建引擎、
 `publish` 写报告。缺模型/缺运行库时错误文本直接带路径；引擎层面的失败则上一行就是插件的
@@ -639,6 +639,31 @@ FSR4(input=?, multi=2, scene_threshold=0.12, duplicate_threshold=0.005, camera=0
 
 > [!NOTE]
 > 走 D3D12 后备缓冲 + Vulkan（vkd3d）共享纹理，引擎包缺失时报 `bin\fsr4 not found`；速度与画质在 sm_86 上都不如同门的 DLSS-G。
+
+***
+
+### ANR
+
+> 所需依赖：  
+> plugins: [vs-framegen](https://github.com/o5-null/vs-framegen)（`vanr.dll`；引擎包不随发行包提供）  
+> vs-plugins: 自备 ANR 安装目录（`<包根>\vs-plugins\anr\`，含 `nvngx_dlssg.dll` / `nr_fg.ini` / `programs\` 等）
+
+```python
+ANR(input=?, multi=2, scene_threshold=0.12, camera=0, fps_in=23.976, gpu=None, proxy_dir=None, log=False)
+```
+
+用 Apex Neural Rendering 生成中间帧，补到固定整数倍。参数含义同 [DLSSG_NV](#dlssg_nv)，
+区别只有倍率上限与引擎包的获取方式（<kbd>camera</kbd> 对本引擎无效）。
+
+||||
+|:---|:---|:---|
+| <kbd>multi</kbd> | `2`\|`3`\|`4`\|`5`\|`6` | 帧率倍数（引擎上限 6 ，运行期再受 provider 的 `MultiFrameCountMax` 限制） |
+| <kbd>proxy_dir</kbd> | 字符串\|`None` | 指定引擎包目录， `None` 用插件默认（DLL 同级的 `anr` ） |
+
+> [!NOTE]
+> ANR 是替换 `nvngx_dlssg.dll` 的 OptiScaler custom provider，整包由用户自备（无公开再分发许可）。
+> 缺件时启动报 `vanr: no Apex Neural Rendering provider under …`；最小可用分辨率 640×360。
+> 引擎没有编入原生 playkit 桥，只能用 VS 预设（`MEMC_ANR.vpy`）或本模块。
 
 ***
 

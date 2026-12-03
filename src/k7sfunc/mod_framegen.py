@@ -1,4 +1,4 @@
-"""补帧 - 帧生成（vs-framegen：DLSS-G / XeSS-FG / VFG / FSR4）
+"""补帧 - 帧生成（vs-framegen：DLSS-G / XeSS-FG / VFG / FSR4 / ANR）
 
 """
 
@@ -16,7 +16,7 @@ from ._internal import (
 
 ##################################################
 ## 帧生成补帧 # helper
-## 四个引擎共用一套宿主：vdlssg / vxessfg / vvfg / vfsr4（vs-framegen）
+## 五个引擎共用一套宿主：vdlssg / vxessfg / vvfg / vfsr4 / vanr（vs-framegen）
 ##################################################
 
 ## 每个命名空间支持的倍率由引擎决定：vfsr4 固定 2；vxessfg 在 sm86 上也只放行 2
@@ -26,6 +26,9 @@ FRAMEGEN_ENGINES = {
 	"vxessfg" : {"name" : "XeSS-FG", "multi" : [2]},
 	"vvfg" : {"name" : "VFG", "multi" : [2, 3, 4, 5, 6, 7, 8]},
 	"vfsr4" : {"name" : "FSR4", "multi" : [2]},
+	# ANR 的上限来自引擎包（nr_fg.ini 的 max_generated=5 → 6×）；
+	# 插件 vanr.dll 由 vs-framegen 发行，引擎包按许可由用户自备
+	"vanr" : {"name" : "ANR", "multi" : [2, 3, 4, 5, 6]},
 	# 这里只登记倍率范围，给 mod_vpy 的参数解析用；aji 不走 FRAMEGEN_HUB
 	# （插件函数是 vsaji.Rife，宿主由 mod_aji.RIFE_AJI 负责）
 	# vsaji 的 factor 接受 2..16，比 vs-framegen 的引擎宽
@@ -215,6 +218,42 @@ def FSR4(
 	return FRAMEGEN_HUB(
 		input=input,
 		engine_ns="vfsr4",
+		multi=multi,
+		scene_threshold=scene_threshold,
+		camera=camera,
+		fps_in=fps_in,
+		gpu=gpu,
+		proxy_dir=proxy_dir,
+		log=log,
+		func_name=func_name,
+	)
+
+##################################################
+## 帧生成补帧 ANR (Apex Neural Rendering，自备引擎包)
+##################################################
+
+def ANR(
+	input : vs.VideoNode,
+	multi : typing.Literal[2, 3, 4, 5, 6] = 2,
+	scene_threshold : float = 0.12,
+	camera : int = 0,
+	fps_in : float = 23.976,
+	gpu : typing.Optional[int] = None,
+	proxy_dir : typing.Optional[str] = None,
+	log : bool = False,
+) -> vs.VideoNode :
+	"""ANR 补帧：vanr.dll 由 vs-framegen 构建发行（0.2.2 尚未包含），引擎包按许可由用户自备。
+
+	proxy_dir 指向含 nr_fg.ini 的 ANR 安装目录；省略时插件按
+	<vanr.dll 所在目录>\\anr 找。
+	"""
+
+	func_name = "ANR"
+	_validate_literal(func_name, "camera", camera, [0, 1, 2, 3])
+
+	return FRAMEGEN_HUB(
+		input=input,
+		engine_ns="vanr",
 		multi=multi,
 		scene_threshold=scene_threshold,
 		camera=camera,

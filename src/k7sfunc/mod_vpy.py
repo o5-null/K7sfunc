@@ -64,6 +64,9 @@ FRAMEGEN_VPY_OPTIONS = {
 	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
 	"vvfg" : ("multi", "mode", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
 	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "log", "stats"),
+	# ANR：引擎包由用户自备，proxy_dir 可指向 nr_fg.ini 所在目录
+	# （省略时插件按 <vanr.dll 目录>\anr 解析）
+	"vanr" : ("multi", "scene", "duplicate", "force8bit", "proxy_dir", "pre_h", "gpu", "log", "stats"),
 	# aji 的 RIFE：没有 duplicate/camera；模型与推理后端可以现场换（重建滤镜才生效）
 	"vaji" : ("multi", "scene", "model", "ensemble", "backend", "pre_h", "gpu", "log", "stats"),
 }
@@ -74,6 +77,8 @@ _FRAMEGEN_PLUGIN_ARGS = {
 	"vxessfg" : (),
 	"vvfg" : ("mode",),
 	"vfsr4" : ("camera",),
+	# ANR：插件参数名就是 proxy_dir（vpy 的 user-data/env 键名也用这个名字）
+	"vanr" : ("proxy_dir",),
 	# aji 没有插件级附加参数：conf/模型/后端都由 mod_aji 拼
 	"vaji" : (),
 }
@@ -87,6 +92,7 @@ _FRAMEGEN_SCRIPT_LABELS = {
 	"vxessfg" : "MEMC_XESSFG",
 	"vvfg" : "MEMC_VFG",
 	"vfsr4" : "MEMC_FSR4",
+	"vanr" : "MEMC_ANR",
 	"vaji" : "MEMC_RIFE_AJI",
 }
 
@@ -96,6 +102,7 @@ _FRAMEGEN_TITLES = {
 	"vxessfg" : "XeSS-FG",
 	"vvfg" : "VFG",
 	"vfsr4" : "FSR4",
+	"vanr" : "ANR",
 	"vaji" : "RIFE-AJI",
 	"vaji_upscale" : "超分-AJI",
 	"vaji_tfix" : "时序-AJI",
@@ -118,6 +125,8 @@ _FRAMEGEN_VALUE_SPECS = {
 	"backend" : ("text", None, None),
 	"before_upscale" : (bool, None, None),
 	"gpu" : ("gpu", 0, None),
+	# 引擎包路径：保留大小写与反斜杠，只去首尾空白
+	"proxy_dir" : ("text", None, None),
 }
 
 ## 取值解析失败的哨兵：与合法的 None（gpu=auto）区分开
@@ -760,6 +769,7 @@ def FRAMEGEN_VPY(
 	backend : str = "auto",
 	pre_h : int = 0,
 	gpu : typing.Optional[int] = None,
+	proxy_dir : str = "",
 	log : bool = False,
 	stats : bool = False,
 	publish : bool = True,
@@ -795,6 +805,7 @@ def FRAMEGEN_VPY(
 		"backend" : backend,
 		"pre_h" : pre_h, "gpu" : gpu, "log" : bool(log),
 		"stats" : bool(stats),
+		"proxy_dir" : proxy_dir,
 	})
 	# aji 的缺省档：没写就用 4.14，与旧脚本一致
 	if engine == "vaji" and not values.get("model") :

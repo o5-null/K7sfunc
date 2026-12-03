@@ -77,10 +77,12 @@ local CAPS = {
 	['MEMC_FSR4.vpy'] = 2,
 	-- aji 的 rife_factor 只吃整数倍（vpy 侧 FRAMEGEN_VPY 会按 multi 取整倍数）
 	['MEMC_RIFE_AJI.vpy'] = 6,
+	-- ANR（Apex Neural Rendering）引擎上限 6×（nr_fg.ini 的 max_generated=5）
+	['MEMC_ANR.vpy'] = 6,
 }
 
--- 原生 playkit 滤镜的 multi 上限（plugin 侧 engineMaxMulti(Dlss) = 6）
-local PLAYKIT_CAP = 6
+-- 原生 playkit 滤镜的 multi 上限（VFG 引擎 8×；DLSS 引擎 6×，由 vf_playkit 按 caps 下调）
+local PLAYKIT_CAP = 8
 -- 原生滤镜没有"不指定"这个状态（multi 是 vf_playkit 的必填参数，默认 6×）：
 -- 没设过全局倍数时按 2×，避免"什么都没选却跑 6 倍"。
 local NATIVE_DEFAULT = 2
@@ -163,6 +165,27 @@ local function vpy_cap(script, ud_text)
 	return CAPS[name] or MAX_MULTI
 end
 
+-- 当前滤镜链能吃多少倍：取链上所有滤镜里最小的上限。
+-- 没挂滤镜时按全局上限；这样 set 8 在 ANR 上会直接存成 6，菜单/状态与 vpy 实际一致。
+local function chain_cap()
+	local chain = mp.get_property_native('vf')
+	if type(chain) ~= 'table' then
+		return MAX_MULTI
+	end
+	local cap = MAX_MULTI
+	for _, filter in ipairs(chain) do
+		if type(filter.params) == 'table' then
+			if filter.name == 'vapoursynth' then
+				cap = math.min(cap, vpy_cap(filter.params.file, filter.params['user-data']))
+			elseif filter.name == 'playkit' then
+				-- 原生滤镜的真实上限由引擎在桥里按 caps 再下调，这里只管注入上限
+				cap = math.min(cap, PLAYKIT_CAP)
+			end
+		end
+	end
+	return cap
+end
+
 -- 在 user-data 里写入/去掉 multi，其它键保留；multi 固定放最前，结果顺序稳定，
 -- 同一份设置重复套用不会因为顺序变化而反复重建滤镜
 local function with_multi(text, value)
@@ -208,9 +231,12 @@ local function rewrite(chain)
 			elseif filter.name == 'playkit' then
 				-- 原生滤镜不认"不指定"：multi 是必填参数，缺省时 vf_playkit 自己会给 6×。
 				-- 所以这里始终写一个值，没设过全局倍数就按 NATIVE_DEFAULT（2×）。
+				-- 值必须是字符串：mpv 的 set_obj_settings_list 只收
+				-- MPV_FORMAT_STRING（m_option.c），写数字会让整次 vf 写入失败，
+				-- 表现就是"菜单改了倍数、滤镜没重建"。
 				local value = math.min(multi or NATIVE_DEFAULT, PLAYKIT_CAP)
 				if tonumber(params.multi) ~= value then
-					params.multi = value
+					params.multi = tostring(value)
 					changed = true
 				end
 				-- log 是可选键：没设过就保持滤镜自己的默认（1），设过才写/删。
@@ -220,7 +246,7 @@ local function rewrite(chain)
 						changed = true
 					end
 				elseif tonumber(params.log) ~= log then
-					params.log = log
+					params.log = tostring(log)
 					changed = true
 				end
 			end
@@ -295,7 +321,7 @@ mp.register_script_message('set', function(text)
 		return
 	end
 
-	multi = clamp(value)
+	multi = math.max(MIN_MULTI, math.min(chain_cap(), clamp(value)))
 	save_state()
 	apply_now()
 	mp.osd_message(describe(), 2)
