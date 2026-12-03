@@ -22,10 +22,17 @@ k7f_multi.lua —— 通用插帧倍数：一处设置，对所有补帧滤镜�
 就把 multi 写进去——一次初始化，不会先建 6× 再改成目标值。没有设定过倍数时原生滤镜按
 2×（vf_playkit 自己的默认是 6×，太激进）。
 
+原生滤镜的引擎参数（切镜/去重阈值、VFG 模型档位）同样在这里落盘并注入 vf 链：
+vf_playkit 只在滤镜创建时读取它们，所以这些改动和倍数一样会重建一次滤镜。菜单在
+`VF 滤镜 (&F) > 原生滤镜` 下，每个原生条目各自带一个参数子菜单。
+
 脚本消息：
   script-message-to k7f_multi set 4
   script-message-to k7f_multi clear
   script-message-to k7f_multi status
+  script-message-to k7f_multi cut 0.2        （clear = 跟随滤镜默认 0.12）
+  script-message-to k7f_multi dup 0.01       （clear = 跟随滤镜默认 0.005）
+  script-message-to k7f_multi mode 2         （0 low / 1 medium / 2 high，clear = 默认 1）
   script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
 ]]
 
@@ -92,6 +99,20 @@ local multi = nil
 -- 原生滤镜的日志开关：nil = 不注入（用 vf_playkit 默认 1），0 = 静默，1 = 详细。
 -- 只对 playkit 滤镜有意义；vpy 预设不读这个键。
 local log = nil
+-- 原生滤镜的引擎参数。nil = 不注入，沿用 vf_playkit 的默认值
+-- （cut=0.12 切镜阈值、dup=0.005 去重阈值、mode=1 medium 档）。
+-- 它们和 multi 一样只在滤镜创建时读取，改动会重建滤镜。
+local EXTRAS = {
+	cut = { min = 0, max = 1, format = '%.4g' },
+	dup = { min = 0, max = 1, format = '%.4g' },
+	mode = { min = 0, max = 2, format = '%d', integer = true },
+}
+local EXTRA_ORDER = { 'cut', 'dup', 'mode' }
+local EXTRA_LABELS = { cut = '切镜阈值', dup = '去重阈值', mode = 'VFG 档位' }
+local extras = {}
+-- 哪些键是本脚本写进 vf 链的：只在"自己写过"时才在 clear 后删掉，
+-- 用户手写 native 规格带来的 cut/dup/mode 不会被观察者误删。
+local injected = {}
 -- 我们自己正在写 vf：观察者要忽略这次变化，避免反复重建
 local applying = false
 
@@ -101,6 +122,23 @@ end
 
 local function clamp(value)
 	return math.max(MIN_MULTI, math.min(MAX_MULTI, math.floor(value)))
+end
+
+-- 原生滤镜参数一律夹到合法区间；mode 取整（0/1/2），cut/dup 保留小数
+local function clamp_extra(key, value)
+	local spec = EXTRAS[key]
+	if not spec or value == nil then
+		return nil
+	end
+	value = math.max(spec.min, math.min(spec.max, value))
+	if spec.integer then
+		value = math.floor(value + 0.5)
+	end
+	return value
+end
+
+local function extra_text(key, value)
+	return string.format(EXTRAS[key].format, value)
 end
 
 local function load_state()
@@ -117,6 +155,11 @@ local function load_state()
 	if lv == 0 or lv == 1 then
 		log = lv
 	end
+	if data then
+		for _, key in ipairs(EXTRA_ORDER) do
+			extras[key] = clamp_extra(key, tonumber(data[key]))
+		end
+	end
 end
 
 local function save_state()
@@ -127,7 +170,13 @@ local function save_state()
 	end
 
 	-- 没有设定 = 删掉记录，下次启动回到各脚本默认
-	if not multi and log == nil then
+	local has_extra = false
+	for _, key in ipairs(EXTRA_ORDER) do
+		if extras[key] ~= nil then
+			has_extra = true
+		end
+	end
+	if not multi and log == nil and not has_extra then
 		local fh = io.open(path, 'r')
 		if not fh then
 			return
@@ -146,6 +195,9 @@ local function save_state()
 	end
 	if log ~= nil then
 		payload.log = log
+	end
+	for _, key in ipairs(EXTRA_ORDER) do
+		payload[key] = extras[key]
 	end
 	local ok, err = B.write_json(path, payload)
 	if not ok then
@@ -249,6 +301,24 @@ local function rewrite(chain)
 					params.log = tostring(log)
 					changed = true
 				end
+				-- 切镜/去重阈值、VFG 档位同样是可选键：没设过就删掉注入的键，
+				-- 让 vf_playkit 回到自己的默认值（0.12 / 0.005 / 1）。
+				for _, key in ipairs(EXTRA_ORDER) do
+					local value = extras[key]
+					if value == nil then
+						if injected[key] and params[key] ~= nil then
+							params[key] = nil
+							changed = true
+						end
+					else
+						local text = extra_text(key, value)
+						if tostring(params[key]) ~= text then
+							params[key] = text
+							changed = true
+						end
+						injected[key] = true
+					end
+				end
 			end
 		end
 	end
@@ -311,6 +381,15 @@ local function describe()
 	elseif log == 1 then
 		text = text .. '，原生日志：详细'
 	end
+	local parts = {}
+	for _, key in ipairs(EXTRA_ORDER) do
+		if extras[key] ~= nil then
+			parts[#parts + 1] = ('%s %s'):format(EXTRA_LABELS[key], extra_text(key, extras[key]))
+		end
+	end
+	if #parts > 0 then
+		text = text .. '，' .. table.concat(parts, '，')
+	end
 	return text
 end
 
@@ -356,6 +435,30 @@ mp.register_script_message('log', function(text)
 	mp.osd_message(describe(), 2)
 end)
 
+-- 原生滤镜的引擎参数：cut（切镜）/ dup（去重）/ mode（VFG 档位）。
+-- clear = 回到滤镜默认（0.12 / 0.005 / 1），会重建一次滤镜。
+local function set_extra(key, text)
+	if text == 'clear' or text == '' then
+		extras[key] = nil
+	else
+		local value = tonumber(text)
+		if not value then
+			mp.osd_message(('%s：无效参数 %s'):format(EXTRA_LABELS[key], tostring(text)), 2)
+			return
+		end
+		extras[key] = clamp_extra(key, value)
+	end
+	save_state()
+	apply_now()
+	mp.osd_message(describe(), 2)
+end
+
+for _, key in ipairs(EXTRA_ORDER) do
+	mp.register_script_message(key, function(text)
+		set_extra(key, text)
+	end)
+end
+
 -- 原生滤镜的套用：菜单命令把 vf 规格（playkit:param=value:…）发过来，这里连同当前
 -- 倍数一次写进 `vf set`，所以引擎只初始化一次。规格里不带 multi（带了也以这里为准）。
 mp.register_script_message('native', function(spec)
@@ -365,7 +468,15 @@ mp.register_script_message('native', function(spec)
 	end
 
 	local value = math.min(multi or NATIVE_DEFAULT, PLAYKIT_CAP)
-	local suffix = log ~= nil and (':log=%d'):format(log) or ''
+	-- 切镜/去重/档位也在第一次建滤镜时就带上，避免"先建默认档、再重建到目标档"
+	local extra = ''
+	for _, key in ipairs(EXTRA_ORDER) do
+		if extras[key] ~= nil then
+			extra = extra .. (':%s=%s'):format(key, extra_text(key, extras[key]))
+			injected[key] = true
+		end
+	end
+	local suffix = (log ~= nil and (':log=%d'):format(log) or '') .. extra
 	local name, rest = spec:match('^([^:]+):(.+)$')
 	local with_multi
 	if name then
@@ -390,7 +501,8 @@ end)
 -- 预设套用时补上同一个值：menu.conf / 键位都是 `vf set vapoursynth=…`，
 -- 命令本身不带倍数，由这里统一注入
 mp.observe_property('vf', 'native', function(_, chain)
-	if applying or (not multi and log == nil) or type(chain) ~= 'table' then
+	if applying or not (multi or log ~= nil or extras.cut or extras.dup or extras.mode)
+		or type(chain) ~= 'table' then
 		return
 	end
 	if rewrite(chain) then
@@ -404,4 +516,9 @@ if multi then
 end
 if log ~= nil then
 	msg.info(('启动时恢复原生日志设定 log=%d'):format(log))
+end
+for _, key in ipairs(EXTRA_ORDER) do
+	if extras[key] ~= nil then
+		msg.info(('启动时恢复%s设定 %s'):format(EXTRA_LABELS[key], extra_text(key, extras[key])))
+	end
 end
