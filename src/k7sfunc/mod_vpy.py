@@ -9,7 +9,7 @@
 
 约定（与 k7f_vpypar.lua 的参数表一致，改键名要两边一起改）：
     优先级  字面量 < 环境变量 `<NS>_<KEY>` < user_data
-    键名    multi / scene / camera / preset / pre_h / gpu / log / stats
+    键名    multi / scene / camera / preset / sr / sr_order / pre_h / gpu / log / stats
 
 本模块不抛"参数非法"以外的异常：上行报告写失败只影响 OSD，不能打断播放。
 """
@@ -28,6 +28,7 @@ import vapoursynth as vs
 from ._internal import core
 from . import _vpy_debug
 from .mod_memc import FRAMEGEN_ENGINES
+from .mod_framegen import FRAMEGEN_SR_SIZE
 
 __all__ = [
 	"VPY_PARSE_USER_DATA",
@@ -60,7 +61,7 @@ STATS_INTERVAL = 0.5
 
 # 每个引擎在 vpy 里暴露哪些参数通道（决定 env / user_data 认哪些键、报告里有哪些字段）
 FRAMEGEN_VPY_OPTIONS = {
-	"vdlssg" : ("multi", "scene", "duplicate", "force8bit", "preset", "pre_h", "gpu", "log", "stats"),
+	"vdlssg" : ("multi", "scene", "duplicate", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "log", "stats"),
 	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
 	"vvfg" : ("multi", "mode", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
 	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "log", "stats"),
@@ -108,6 +109,9 @@ _FRAMEGEN_TITLES = {
 	"vaji_tfix" : "时序-AJI",
 }
 
+## 这几个键的取值 0 表示"关闭/不做"，属于默认状态，日志里不当作参数列出
+_FRAMEGEN_NEUTRAL = {"pre_h" : 0, "sr_order" : 0, "camera" : 0}
+
 ## 各键的取值规则：cast(int/float/bool/str/"gpu") + 上下限（multi 的界由引擎决定）
 _FRAMEGEN_VALUE_SPECS = {
 	"multi" : (int, None, None),
@@ -120,6 +124,10 @@ _FRAMEGEN_VALUE_SPECS = {
 	"log" : (bool, None, None),
 	"stats" : (bool, None, None),
 	"preset" : (str, None, None),
+	# 超分目标：2x / 1080p / 1920x1080，按源尺寸在构图时折算成绝对像素
+	"sr" : ("text", None, None),
+	# 0 = 先超分再插帧，1 = 先插帧再超分；multi=1（仅超分）时无效
+	"sr_order" : (int, 0, 1),
 	"model" : ("text", None, None),
 	"ensemble" : (bool, None, None),
 	"backend" : ("text", None, None),
@@ -200,12 +208,304 @@ def _trace_tail(exc : BaseException) -> str :
 
 
 def _format_values(values : dict) -> str :
-	"""一行参数摘要：跳过空值与关掉的开关，避免半屏 None/False。"""
+	"""一行参数摘要：跳过空值与关掉的开关，避免半屏 None/False。
+
+	注意 `0 == False`：用身份判断，数值 0 是用户真给了 0（如 scene=0 关场景切换），
+	必须照原样打出来，不能跟着 False 一起被吞掉。
+	"""
 
 	return " · ".join(
 		f"{key}={value}" for key, value in values.items()
-		if value not in (None, "", False)
+		if value is not None and value != "" and value is not False
 	)
+
+
+def _console_stream() :
+	"""返回一条可写的控制台流，没有就返回 None。
+
+	mpv.exe 是 GUI 子系统进程，嵌在里面的 Python 没有控制台时 `sys.stderr` 与
+	`sys.stdout` 都是 None。`print(file=sys.stderr)` 会因此静默落到 stdout 再静默
+	丢弃，但 `sys.stderr.flush()` 会直接抛 `AttributeError`，把真正的失败原因和
+	sidecar 一起盖掉。出错路径只能尽力而为，不能反过来抛异常。
+	"""
+
+	for stream in (sys.stderr, sys.stdout) :
+		if stream is not None :
+			return stream
+	return None
+
+
+## 帧属性里的 H.273 数值 → 日志可读名：写 `bt709` 远比写 `1` 好认
+## （Vs 的 `_Matrix`/`_Primaries`/`_Transfer`/`_ChromaLocation` 都是 H.273 码）。
+_FRAME_MATRIX_LABELS = {
+	0 : "rgb", 1 : "bt709", 2 : "unspec", 4 : "fcc", 5 : "bt470bg",
+	6 : "smpte170m", 7 : "smpte240m", 8 : "ycgco", 9 : "bt2020nc", 10 : "bt2020c",
+	11 : "smpte2085", 12 : "chroma-derived-nc", 13 : "chroma-derived-c", 14 : "ictcp",
+}
+_FRAME_PRIMARIES_LABELS = {
+	1 : "bt709", 4 : "bt470m", 5 : "bt470bg", 6 : "smpte170m", 7 : "smpte240m",
+	8 : "film", 9 : "bt2020", 10 : "smpte428", 11 : "smpte431", 12 : "smpte432",
+	22 : "ebu3213",
+}
+_FRAME_TRANSFER_LABELS = {
+	1 : "bt709", 2 : "unspec", 4 : "gamma22", 5 : "gamma28", 6 : "smpte170m",
+	7 : "smpte240m", 8 : "linear", 9 : "log100", 10 : "log316",
+	11 : "iec61966-2-4", 12 : "bt1361", 13 : "iec61966-2-1", 14 : "bt2020-10",
+	15 : "bt2020-12", 16 : "smpte2084", 17 : "smpte428", 18 : "arib-std-b67",
+}
+_FRAME_CHROMA_LABELS = {
+	0 : "left", 1 : "center", 2 : "topleft", 3 : "top", 4 : "bottomleft", 5 : "bottom",
+}
+
+
+def _label_of(table : dict, value) -> str :
+	"""H.273 码 → 名称；缺失或非整数时给 `?`，绝不因为日志取值抛异常。"""
+
+	if value is None :
+		return "?"
+	try :
+		return table.get(int(value), str(int(value)))
+	except Exception :
+		return "?"
+
+
+def _prop_number(props, key) :
+	"""安全读取一个整数帧属性；没有就返回 None。"""
+
+	try :
+		value = props.get(key) if props is not None else None
+		return int(value) if value is not None else None
+	except Exception :
+		return None
+
+
+def _color_desc(props) -> str :
+	"""range/matrix/prim/trc/chroma 的可读摘要，对齐原生滤镜的 `open desc` 字段。
+
+	mpv 路径只写 `_ColorSpace`，没有 `_Matrix` 时退到它；还是没有说明源没声明
+	（未标记的 SDR 常见），日志写 `?` 而不是硬报 709。
+	"""
+
+	if props is None :
+		return "range=? matrix=? prim=? trc=? chroma=?"
+	range_code = _prop_number(props, "_ColorRange")
+	range_text = {0 : "limited", 1 : "full"}.get(range_code, "?")
+	matrix_code = _prop_number(props, "_Matrix")
+	if matrix_code is None :
+		matrix_code = _prop_number(props, "_ColorSpace")
+	return ("range=" + range_text
+			+ " matrix=" + _label_of(_FRAME_MATRIX_LABELS, matrix_code)
+			+ " prim=" + _label_of(_FRAME_PRIMARIES_LABELS, _prop_number(props, "_Primaries"))
+			+ " trc=" + _label_of(_FRAME_TRANSFER_LABELS, _prop_number(props, "_Transfer"))
+			+ " chroma=" + _label_of(_FRAME_CHROMA_LABELS, _prop_number(props, "_ChromaLocation")))
+
+
+def _clip_desc(clip) -> str :
+	"""一行描述交给引擎的画面，键名/顺序与原生滤镜的 `open desc` 对齐：
+
+	`in=1920x816 fmt=yuv420p8 bits=8 sub=1/1`
+
+	只读 clip 的静态信息（宽高/像素格式/位深/取样），不取帧：mpv 的
+	vapoursynth 滤镜禁止在 init 阶段取帧（vf_vapoursynth.c:515），
+	颜色属性要等首帧，由 `_color_probe()` 另行补一行 `range=/matrix=…`。
+	"""
+
+	try :
+		size = f"{int(clip.width)}x{int(clip.height)}"
+	except Exception :
+		size = "?x?"
+	fmt = getattr(clip, "format", None)
+	name = str(getattr(fmt, "name", "") or "?")
+	bits = getattr(fmt, "bits_per_sample", "?")
+	head = f"in={size} fmt={name} bits={bits}"
+	sub_w = getattr(fmt, "subsampling_w", None)
+	sub_h = getattr(fmt, "subsampling_h", None)
+	if sub_w is not None and sub_h is not None :
+		head += f" sub={int(sub_w)}/{int(sub_h)}"
+	return head
+
+
+def _color_probe(clip) :
+	"""把「首帧色彩属性」日志挂进链路：第一帧真正求值时才打。
+
+	mpv 的 vapoursynth 滤镜在 init 里取帧会直接告警
+	（`Frame requested during init! This is unsupported.`）并给一个黑色假帧，
+	取到的属性也就不可信。这里用 `std.ModifyFrame` 脱一层：selector 在真实
+	求帧时运行，原样返回同一帧，不复制画面；只在那一次打印颜色字段。
+	挂失败就返回原 clip，日志绝不能挡住画面。
+	"""
+
+	done = []
+
+	def _select(n, f) :
+		if not done :
+			done.append(n)
+			try :
+				stream = _console_stream()
+				if stream is not None :
+					print(_log_field("色彩", _color_desc(f.props)), file = stream, flush = True)
+			except Exception :
+				pass
+		return f
+
+	try :
+		return core.std.ModifyFrame(clip = clip, clips = [clip], selector = _select)
+	except Exception :
+		return clip
+
+
+def _log_field(label : str, text : str) -> str :
+	"""明细行：按显示宽度对齐（中文占两列），前缀与加载行一致。"""
+
+	width = sum(2 if ord(ch) > 0x2E7F else 1 for ch in label)
+	return f"[k7sfunc]   {label}{' ' * max(2, 9 - width)}{text}"
+
+
+## 本进程内已经构建过的 (脚本路径, 引擎)：第二次出现就是滤镜重载
+## （seek 会重跑 vpy，前端改参则移除后重建，见 docs/mpv-osd-vpy-params.md:32）。
+## 放在模块级而不是脚本里：k7sfunc 在 mpv 的 Python 解释器里只导入一次，
+## 模块状态能跨多次 vpy 求值保留下来。
+_built_scripts = set()
+
+## 上一次构图的脚本路径：换成另一个脚本（前端换引擎/预设）时标成「切换」，
+## 比只写「加载」更贴近用户做的操作。
+_last_script = None
+
+
+def _announce_build(script_file, title : str, engine : str) -> None :
+	"""每次 vpy 构图打一行 info 日志，对齐原生滤镜的 create 日志。
+
+	原生滤镜在 `fg_create.cpp` 的 create 里无条件打印一行（如
+	`[vdlssg] core API 4.0, args: …`），seek / 换参重建时会再打一次；
+	vpy 侧此前只有 `log=1` 才有输出，用户无法确认脚本到底加载了没有。
+	这里不带开关，只在构图时出现。
+
+	同一脚本同一引擎再次构建记「重载」，换成另一个脚本记「切换」，
+	其余记「加载」——分别对应 seek/改参、前端换引擎、初次挂载。
+	明细（dll / 输入格式 / 参数）由 `_announce_engine()` 在插件定位后补齐，
+	和原生滤镜的 dll/proxy/desc 行对齐。
+
+	与 `_vpy_debug` 一样走 stderr：`2> 文件` 能单独收走，也不和 mpv 自己的日志
+	（stdout）搅在一起。没有控制台时静默跳过，日志绝不能反过来打断构图。
+	"""
+
+	global _last_script
+	path = os.path.abspath(os.fspath(script_file)) if script_file else ""
+	key = (path, engine)
+	if _last_script and path and path != _last_script :
+		kind = "切换"
+	elif key in _built_scripts :
+		kind = "重载"
+	else :
+		kind = "加载"
+	_built_scripts.add(key)
+	_last_script = path
+
+	name = os.path.basename(path) if path else "vpy"
+	stream = _console_stream()
+	if stream is None :
+		return
+	try :
+		print(f"[k7sfunc] {kind} {name} · {title}（{engine}）", file = stream, flush = True)
+	except Exception :
+		pass
+
+
+def _announce_engine(engine : str, plugin_path, plugin_info, clip, source = None,
+		values : dict = None) -> None :
+	"""插件就位后的明细块：dll / 版本 / 代理 / 输入格式 / 实际参数。
+
+	对应原生滤镜 create 期间的
+	`playkit: dll …`、`proxy …`、`open desc in=…`、`bridge ABI …` 几行；
+	vpy 侧只有 k7sfunc 知道这些事实，插件自身又把日志藏在 `log=1` 后面，
+	所以在这里一次性打出，不再受 `log` 开关控制。
+
+	`clip` 是真正喂给引擎的那一路（pre_h 之后），`source` 是源；两者尺寸不同
+	时补一行缩放说明，免得用户以为 pre_h 没生效。
+	"""
+
+	stream = _console_stream()
+	if stream is None :
+		return
+	values = values or {}
+	lines = []
+
+	if engine in ("vaji", "vaji_upscale", "vaji_tfix") :
+		lines.append(("dll", "vsaji.dll (vs plugin)"))
+	elif plugin_path :
+		lines.append(("dll", f"{plugin_path} (vs plugin)"))
+	else :
+		lines.append(("dll", "已由宿主预加载（路径未知）"))
+
+	if plugin_info :
+		version = plugin_info.get("version")
+		file_version = plugin_info.get("file_version")
+		parts = []
+		if version :
+			parts.append(f"插件 {version}")
+		if file_version :
+			parts.append(f"文件 {file_version}")
+		if parts :
+			lines.append(("版本", " · ".join(parts)))
+
+	proxy = values.get("proxy_dir")
+	if proxy :
+		lines.append(("代理", f"{proxy}（proxy_dir）"))
+	elif engine in ("vdlssg", "vanr") :
+		lines.append(("代理", "插件默认（未指定 proxy_dir）"))
+
+	lines.append(("输入", _clip_desc(clip)))
+	if values.get("pre_h") and source is not None :
+		try :
+			if (int(source.width), int(source.height)) != (int(clip.width), int(clip.height)) :
+				lines.append(("缩放", f"pre_h={values['pre_h']} · "
+							   f"{int(source.width)}x{int(source.height)} → "
+							   f"{int(clip.width)}x{int(clip.height)}"))
+		except Exception :
+			pass
+
+	gpu = values.get("gpu")
+	lines.append(("适配器", "gpu=auto（跟随插件默认）" if gpu is None else f"gpu={gpu}（序号）"))
+
+	# 只列这个引擎真正接收的键：values 里带着全部入口的默认值，
+	# 直接整表打出去会把 vvfg 的 mode、aji 的 backend 挂到 vdlssg 头上。
+	allowed = FRAMEGEN_VPY_OPTIONS.get(engine) or AJI_VPY_OPTIONS.get(engine) or ()
+	params = {key : values[key] for key in allowed
+			  if key in values and key != "proxy_dir"
+			  # 这三个键的 0 就是"关"，不是用户给的门限值，别当成参数打出来
+			  and values[key] != _FRAMEGEN_NEUTRAL.get(key)}
+	if params :
+		lines.append(("参数", _format_values(params)))
+
+	try :
+		for label, text in lines :
+			print(_log_field(label, text), file = stream)
+		stream.flush()
+	except Exception :
+		pass
+
+
+def _announce_ready(clip, multi = None) -> None :
+	"""构图完成后的就绪行：实际输出尺寸/帧率与倍数。
+
+	原生滤镜的 `bridge ABI …` 用来确认引擎真的开了；vpy 侧对应的是插件调用
+	返回后的输出规格，顺便验证 multi 有没有按预期乘上去。
+	"""
+
+	stream = _console_stream()
+	if stream is None :
+		return
+	try :
+		info = VPY_CLIP_INFO(clip) or {}
+		text = f"out={info.get('w', '?')}x{info.get('h', '?')}"
+		fps = info.get("fps")
+		if fps :
+			text += f" @ {fps:g} fps"
+		if multi :
+			text += f" · ×{int(multi)}"
+		print(_log_field("就绪", text), file = stream, flush = True)
+	except Exception :
+		pass
 
 
 def VPY_FAIL(script_file, *, title = None, engine = None, stage = None, exc = None,
@@ -227,14 +527,20 @@ def VPY_FAIL(script_file, *, title = None, engine = None, stage = None, exc = No
 				exc._k7f_reported = True
 			except Exception :
 				pass
-		print(f"[k7sfunc] ✗ {title}（{engine or '?'}）初始化失败：{message}", file=sys.stderr)
-		print(f"[k7sfunc]   阶段：{stage}", file=sys.stderr)
-		if values :
-			print(f"[k7sfunc]   参数：{_format_values(values)}", file=sys.stderr)
-		if exc is not None :
-			for line in _trace_tail(exc).splitlines() :
-				print(f"[k7sfunc]   {line}", file=sys.stderr)
-		sys.stderr.flush()
+		stream = _console_stream()
+		if stream is not None :
+			# 控制台只是方便人看，写失败不能盖掉原始异常：sidecar 仍要写，调用方仍要 raise
+			try :
+				print(f"[k7sfunc] ✗ {title}（{engine or '?'}）初始化失败：{message}", file=stream)
+				print(f"[k7sfunc]   阶段：{stage}", file=stream)
+				if values :
+					print(f"[k7sfunc]   参数：{_format_values(values)}", file=stream)
+				if exc is not None :
+					for line in _trace_tail(exc).splitlines() :
+						print(f"[k7sfunc]   {line}", file=stream)
+				stream.flush()
+			except Exception :
+				pass
 
 	if script_file :
 		extra = {"stage" : stage, "error" : message}
@@ -764,6 +1070,9 @@ def FRAMEGEN_VPY(
 	force8bit : bool = False,
 	camera : int = 0,
 	preset : typing.Optional[str] = None,
+	# DLSS 超分：目标写成 2x / 1080p / 1920x1080；multi=1 表示只超分不插帧
+	sr : typing.Optional[str] = None,
+	sr_order : int = 0,
 	model : typing.Optional[str] = None,
 	ensemble : bool = False,
 	backend : str = "auto",
@@ -801,7 +1110,8 @@ def FRAMEGEN_VPY(
 		"multi" : multi, "mode" : mode, "scene" : scene, "duplicate" : duplicate,
 		"force8bit" : bool(force8bit),
 		"camera" : camera,
-		"preset" : preset, "model" : model, "ensemble" : bool(ensemble),
+		"preset" : preset, "sr" : sr, "sr_order" : sr_order,
+		"model" : model, "ensemble" : bool(ensemble),
 		"backend" : backend,
 		"pre_h" : pre_h, "gpu" : gpu, "log" : bool(log),
 		"stats" : bool(stats),
@@ -810,8 +1120,18 @@ def FRAMEGEN_VPY(
 	# aji 的缺省档：没写就用 4.14，与旧脚本一致
 	if engine == "vaji" and not values.get("model") :
 		values["model"] = "4.14"
+	# 超分只有 DLSS 支持；multi=1 是"只超分不插帧"，必须配合 sr（与插件侧校验一致）
+	if values.get("sr") :
+		if engine != "vdlssg" :
+			raise vs.Error(f"FRAMEGEN_VPY: sr 只有 DLSS（vdlssg）支持，{engine} 没有超分")
+	else :
+		values["sr"] = ""
+	if engine == "vdlssg" and values["multi"] == 1 and not values["sr"] :
+		raise vs.Error("FRAMEGEN_VPY: multi=1 是“只超分不插帧”，需要同时给 sr（如 sr=2x、sr=1080p）")
 	_bind_values(values)
 	_stage_mark("resolve")
+	# 加载/重载日志：与原生滤镜的 create 日志对齐，不受 log 开关控制
+	_announce_build(script_file, _FRAMEGEN_TITLES.get(engine, engine), engine)
 
 	# 埋点：log 往 stderr 打、stats 往 JSON 写（OSD 常驻行用）；两者都关时什么都不建
 	debug = bool(values["log"])
@@ -827,6 +1147,11 @@ def FRAMEGEN_VPY(
 	if values["pre_h"] and clip.height > values["pre_h"] :
 		_width = int(round(clip.width * values["pre_h"] / clip.height / 2.0)) * 2
 		clip = core.resize.Bicubic(clip, width=_width, height=values["pre_h"])
+	# 超分目标按预缩后的尺寸折算：2x 指最终交付尺寸相对实际送进插帧的源
+	sr_target = ""
+	if values.get("sr") :
+		sr_target = FRAMEGEN_SR_SIZE(values["sr"], clip.width, clip.height, "FRAMEGEN_VPY")
+		values["sr"] = sr_target
 	if stages :
 		stages.mark("resize")
 
@@ -840,9 +1165,17 @@ def FRAMEGEN_VPY(
 		stages.mark("load")
 
 	_stage_mark("prep")
-	## 插件直接吃平面 YUV，省掉进出两趟全分辨率转换；RGB 只把 8/16bit 提到 RGBS
+	## 插件直接吃平面 YUV，省掉进出两趟全分辨率转换；RGB 只把 8/16bit 提到 RGBS。
+	## SR 例外：DLSS 超分只收 RGBS（sr_session.cpp），开了 sr 就必须先把 YUV 转过去，
+	## 输出在下面统一转回 10bit YUV。
 	yuv_in = clip.format.color_family != vs.RGB
-	if yuv_in :
+	if sr_target :
+		yuv_in = False
+		if clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 32 :
+			src = clip
+		else :
+			src = core.resize.Bilinear(clip, format=vs.RGBS)
+	elif yuv_in :
 		src = clip
 	elif clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 32 :
 		src = clip
@@ -862,6 +1195,11 @@ def FRAMEGEN_VPY(
 		args["gpu"] = values["gpu"]
 	if values["force8bit"] :
 		args["force8bit"] = 1
+	if sr_target :
+		args["sr"] = sr_target
+		# multi=1 没有插帧，插件不接受 sr_order（readSuperResolution 会报错）
+		if values["multi"] > 1 :
+			args["sr_order"] = int(values["sr_order"])
 
 	# 只传插件签名里真有的参数：老构建没有 duplicate_threshold / force8bit，新构建才有
 	plugin_info = VPY_PLUGIN_INFO(core, engine, path=plugin_path) if engine != "vaji" else None
@@ -870,10 +1208,16 @@ def FRAMEGEN_VPY(
 		# 默认值不算"用户要求"：duplicate 保持 0.005、force8bit 关时静默丢弃
 		asked = [key for key in args if key not in declared and
 				 ((key == "duplicate_threshold" and values["duplicate"] != 0.005) or
-				  (key == "force8bit" and values["force8bit"]))]
+				  (key == "force8bit" and values["force8bit"]) or
+				  key in ("sr", "sr_order"))]
 		if asked :
 			_warn_unsupported(engine, plugin_info, asked)
 		args = {key : value for key, value in args.items() if key in declared}
+
+	# 明细块：dll/代理/输入格式/实际参数，等插件与参数都确定后再打，避免半途信息
+	# 首帧色彩在真实求帧时才补一行（_color_probe），init 阶段取帧会被 mpv 拒绝
+	src = _color_probe(src)
+	_announce_engine(engine, plugin_path, plugin_info, src, input, values)
 
 	# 建节点包含引擎/代理初始化与首帧预热，是构图耗时的大头
 	_stage_mark("framegen")
@@ -911,6 +1255,9 @@ def FRAMEGEN_VPY(
 		)
 	if stages :
 		stages.mark("fps")
+
+	# 引擎已建好：确认真实的输出规格与倍数（相当于原生滤镜的 bridge ABI 行）
+	_announce_ready(out, values["multi"])
 
 	_stage_mark("publish")
 	if publish :
@@ -958,8 +1305,13 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 	"""按引擎拼 OSD 摘要与参数字段，写 sidecar；失败不影响播放。"""
 
 	keys = FRAMEGEN_VPY_OPTIONS[engine]
-	# FSR4 固定 2×，摘要里写死（与旧脚本文案一致）
-	label = "2×（固定）" if engine == "vfsr4" else "%d×" % values["multi"]
+	# FSR4 固定 2×，摘要里写死（与旧脚本文案一致）；multi=1 是只超分不插帧
+	if engine == "vfsr4" :
+		label = "2×（固定）"
+	elif values["multi"] == 1 :
+		label = "仅超分"
+	else :
+		label = "%d×" % values["multi"]
 	# VFG 的模型档位直接写进摘要：换档是用户当场改的，OSD 上要能看见
 	if "mode" in keys :
 		label += " · 档位 %s" % _FRAMEGEN_MODE_LABELS.get(values["mode"], values["mode"])
@@ -979,12 +1331,19 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 		summary += " · 相机 %d" % values["camera"]
 	if values["pre_h"] :
 		summary += " · 预缩 %dp" % values["pre_h"]
+	if values.get("sr") :
+		summary += " · 超分 %s" % values["sr"]
+		if values["multi"] > 1 and values.get("sr_order") :
+			summary += "（先插帧后超分）"
 
 	params = {"multi" : values["multi"], "scene" : values["scene"]}
 	if "mode" in keys :
 		params["mode"] = values["mode"]
 	if "preset" in keys :
 		params["preset"] = values["preset"]
+	if "sr" in keys and values.get("sr") :
+		params["sr"] = values["sr"]
+		params["sr_order"] = values["sr_order"]
 	if "camera" in keys :
 		params["camera"] = values["camera"]
 	if "force8bit" in keys :
@@ -1177,6 +1536,8 @@ def AJI_VPY(
 	stats_on = bool(values["stats"])
 	_bind_values(values)
 	_stage_mark("resolve")
+	# 加载/重载日志：与 FRAMEGEN_VPY 同一套（超分/时序层各自算一次）
+	_announce_build(script_file, _FRAMEGEN_TITLES.get(engine, engine), engine)
 	stages = _vpy_debug.Stages() if (debug or stats_on) else None
 	if stages :
 		stages.mark("resolve")
@@ -1190,6 +1551,9 @@ def AJI_VPY(
 	plugin_info = VPY_PLUGIN_INFO(
 		core, "vsaji",
 		{"vaji_upscale" : "Upscale", "vaji_tfix" : "TemporalFix"}.get(engine, "Rife"))
+	# 与补帧侧同一套明细块：MIX 脚本里每层引擎各打一块，切层时一眼能对上
+	input = _color_probe(input)
+	_announce_engine(engine, None, plugin_info, input, input, values)
 
 	# 显卡序号：面板的 auto 交给插件默认卡
 	device = values["gpu"] if values["gpu"] is not None else 0
