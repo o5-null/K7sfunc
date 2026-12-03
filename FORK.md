@@ -101,8 +101,12 @@ clip.set_output()
 YUV 直通，矩阵按帧属性（`_Matrix` 缺省回退 `_ColorSpace`）、量化范围按 `_Range`（缺省回退 `_ColorRange`）；
 只有 RGB 源才由模块按帧属性矩阵转回 `YUV420P10`（缺省 709）。
 
-- 倍率：`DLSSG_NV` 为 2–6，`VFG_NV` 为 2–8（单 context 连续出帧），`XESSFG_NV` 只放行 2（sm86 上 3×/4× 会触发
+- 倍率：`DLSSG_NV` 为 1–6（`1` = 只超分、不插帧，必须同时给 `sr`），`VFG_NV` 为 2–8（单 context 连续出帧），`XESSFG_NV` 只放行 2（sm86 上 3×/4× 会触发
   `0xe0d55001` 引擎自杀），`FSR4` 固定 2，`ANR` 为 2–6（引擎包内 `nr_fg.ini` 的 `max_generated=5`）
+- DLSS 超分：`sr` 支持 `2x` / `1.5x` / `1080p` / `4k` / `1920x1080`，模块按源尺寸折算成绝对 `WxH`；
+  只放大（目标必须大于源）。`sr_order=0` 先超分再插帧（零拷贝）、`1` 先插帧再超分；
+  `multi=1` 时只超分，不能给 `sr_order`。插件只收 `RGBS`，开 `sr` 时源会先转 `RGBS`，
+  输出回到目标尺寸的 `YUV420P10`。超分目标在进程内固定，换目标要重启
 - 切镜与重复帧检测都在插件内部，逐帧一次：
   `scene_threshold`（默认 `0.12`）= 两帧梯度方向直方图（HOG）距离，方向与亮度无关，
   闪光/曝光跳变不误判；`duplicate_threshold`（默认 `0.005`）= 32px 块内亮度最大差，
@@ -120,7 +124,8 @@ YUV 直通，矩阵按帧属性（`_Matrix` 缺省回退 `_ColorSpace`）、量�
   且没有原生 playkit 桥
 
 mpv 端的现成脚本不直接调这五个算子，而是走 `FRAMEGEN_VPY`（见下节）：它对 mpv 的
-YUV 帧做直通（不再进出 RGBS 两趟全分辨率转换），只有 RGB 源才转回 `YUV420P10`。
+YUV 帧做直通（不再进出 RGBS 两趟全分辨率转换），只有 RGB 源才转回 `YUV420P10`；
+打开 `sr` 时例外，SR 只收 `RGBS`，源会先转过去、输出在目标尺寸上转回 `YUV420P10`。
 
 模型与 GPU 组件不在本仓库：仍按上游规则从
 [hooke007/dotfiles 的 mpv_addones](https://github.com/hooke007/dotfiles/releases/tag/mpv_addones)

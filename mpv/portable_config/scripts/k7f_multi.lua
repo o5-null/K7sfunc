@@ -33,7 +33,14 @@ vf_playkit 只在滤镜创建时读取它们，所以这些改动和倍数一样
   script-message-to k7f_multi cut 0.2        （clear = 跟随滤镜默认 0.12）
   script-message-to k7f_multi dup 0.01       （clear = 跟随滤镜默认 0.005）
   script-message-to k7f_multi mode 2         （0 low / 1 medium / 2 high，clear = 默认 1）
+  script-message-to k7f_multi sr 2x          （超分目标：2x / 1.5x / 1080p / 1920x1080）
+  script-message-to k7f_multi sr 2x only     （仅超分，不插帧；等价 multi=1）
+  script-message-to k7f_multi sr clear       （关闭超分）
+  script-message-to k7f_multi sro 1          （0 先超分再插帧 / 1 先插帧再超分 / clear 默认 0）
   script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
+
+超分只对 DLSS（MEMC_DLSSG_NV.vpy）生效；打开超分时如果链上没有 DLSS 预设，
+会先套用一次 `~~/vs/MEMC_DLSSG_NV.vpy`，所以菜单里点一下就能开始。
 ]]
 
 local mp = require 'mp'
@@ -110,6 +117,14 @@ local EXTRAS = {
 local EXTRA_ORDER = { 'cut', 'dup', 'mode' }
 local EXTRA_LABELS = { cut = '切镜阈值', dup = '去重阈值', mode = 'VFG 档位' }
 local extras = {}
+-- DLSS 超分：sr 是目标写法（2x / 1.5x / 1080p / 1920x1080），nil = 关闭；
+-- sr_only = 只超分不插帧（注入 multi=1）；sro = 0 先超分再插帧 / 1 先插帧再超分。
+-- 只注入 MEMC_DLSSG_NV.vpy；其它补帧脚本不认识这两个键。
+local sr = nil
+local sr_only = false
+local sro = nil
+-- 自己写进去的 sr/sr_order：关闭超分时只删除自己注入的键，不碰用户手写的值
+local injected_sr = false
 -- 哪些键是本脚本写进 vf 链的：只在"自己写过"时才在 clear 后删掉，
 -- 用户手写 native 规格带来的 cut/dup/mode 不会被观察者误删。
 local injected = {}
@@ -159,6 +174,14 @@ local function load_state()
 		for _, key in ipairs(EXTRA_ORDER) do
 			extras[key] = clamp_extra(key, tonumber(data[key]))
 		end
+		if type(data.sr) == 'string' and data.sr ~= '' then
+			sr = data.sr
+		end
+		sr_only = data.sr_only == true
+		local order = tonumber(data.sro)
+		if order == 0 or order == 1 then
+			sro = order
+		end
 	end
 end
 
@@ -176,7 +199,7 @@ local function save_state()
 			has_extra = true
 		end
 	end
-	if not multi and log == nil and not has_extra then
+	if not multi and log == nil and not has_extra and not sr then
 		local fh = io.open(path, 'r')
 		if not fh then
 			return
@@ -198,6 +221,13 @@ local function save_state()
 	end
 	for _, key in ipairs(EXTRA_ORDER) do
 		payload[key] = extras[key]
+	end
+	if sr then
+		payload.sr = sr
+		payload.sr_only = sr_only
+		if sro ~= nil then
+			payload.sro = sro
+		end
 	end
 	local ok, err = B.write_json(path, payload)
 	if not ok then
@@ -238,19 +268,42 @@ local function chain_cap()
 	return cap
 end
 
--- 在 user-data 里写入/去掉 multi，其它键保留；multi 固定放最前，结果顺序稳定，
--- 同一份设置重复套用不会因为顺序变化而反复重建滤镜
-local function with_multi(text, value)
+-- vpy 脚本名（只留文件名，兼容反斜杠路径）
+local function script_name(file)
+	return tostring(file or ''):gsub('\\', '/'):match('([^/]+)$') or ''
+end
+
+-- 在 user-data 里写入/去掉 multi（以及 DLSSG 的 sr/sr_order），其它键保留；
+-- 固定顺序 multi → sr → sr_order → 其余按字母，结果稳定，重复套用不会反复重建滤镜。
+-- manage_sr 只有 DLSSG 脚本才为真：别的 vpy 即使写了 sr 也不归这里管。
+local function with_multi(text, value, sr_value, sr_order_value, manage_sr)
 	local opts = B.parse_user_data(text)
 	opts.multi = value and tostring(value) or nil
+	if manage_sr then
+		if sr_value ~= nil then
+			opts.sr = sr_value
+			opts.sr_order = sr_order_value and tostring(sr_order_value) or nil
+			injected_sr = true
+		elseif injected_sr then
+			-- 只清理自己注入的键：用户手写在 vf 命令里的 sr 不碰
+			opts.sr = nil
+			opts.sr_order = nil
+		end
+	end
 
 	local order = {}
 	if opts.multi then
 		order[#order + 1] = 'multi'
 	end
+	if opts.sr then
+		order[#order + 1] = 'sr'
+	end
+	if opts.sr_order then
+		order[#order + 1] = 'sr_order'
+	end
 	local rest = {}
 	for key in pairs(opts) do
-		if key ~= 'multi' then
+		if key ~= 'multi' and key ~= 'sr' and key ~= 'sr_order' then
 			rest[#rest + 1] = key
 		end
 	end
@@ -270,12 +323,24 @@ local function rewrite(chain)
 		local params = filter.params
 		if type(params) == 'table' then
 			if filter.name == 'vapoursynth' then
+				local is_dlssg = script_name(params.file) == 'MEMC_DLSSG_NV.vpy'
 				local value = multi
+				local sr_value, sr_order_value
+				if is_dlssg and sr then
+					sr_value = sr
+					-- 仅超分 = 插件侧的 multi=1（用 DLSS 超分代替插帧）
+					if sr_only then
+						value = 1
+					elseif sro == 1 and (value == nil or value > 1) then
+						-- 没显式给倍数时脚本字面量兜底（默认 3），顺序照样传下去
+						sr_order_value = 1
+					end
+				end
 				local old = params['user-data'] or ''
 				if value then
 					value = math.min(value, vpy_cap(params.file, old))
 				end
-				local new = with_multi(old, value)
+				local new = with_multi(old, value, sr_value, sr_order_value, is_dlssg)
 				if new ~= old then
 					params['user-data'] = (new ~= '' and new or nil)
 					changed = true
@@ -381,6 +446,14 @@ local function describe()
 	elseif log == 1 then
 		text = text .. '，原生日志：详细'
 	end
+	if sr then
+		text = text .. '，超分：' .. sr
+		if sr_only then
+			text = text .. '（仅超分）'
+		elseif sro == 1 then
+			text = text .. '（先插帧后超分）'
+		end
+	end
 	local parts = {}
 	for _, key in ipairs(EXTRA_ORDER) do
 		if extras[key] ~= nil then
@@ -393,6 +466,38 @@ local function describe()
 	return text
 end
 
+-- 链上有没有 DLSS 预设：超分只注入 MEMC_DLSSG_NV.vpy
+local function has_dlssg()
+	local chain = mp.get_property_native('vf')
+	if type(chain) ~= 'table' then
+		return false
+	end
+	for _, filter in ipairs(chain) do
+		if filter.name == 'vapoursynth' and type(filter.params) == 'table'
+			and script_name(filter.params.file) == 'MEMC_DLSSG_NV.vpy' then
+			return true
+		end
+	end
+	return false
+end
+
+-- 链上 DLSS 预设当前的 sr（没有超分 / 没有预设都返回 nil）。
+-- SR 会话是进程级单例，播放中换目标或开关超分只有重启 mpv 才可靠，用来提示。
+local function chain_sr()
+	local chain = mp.get_property_native('vf')
+	if type(chain) ~= 'table' then
+		return nil
+	end
+	for _, filter in ipairs(chain) do
+		if filter.name == 'vapoursynth' and type(filter.params) == 'table'
+			and script_name(filter.params.file) == 'MEMC_DLSSG_NV.vpy' then
+			local opts = B.parse_user_data(filter.params['user-data'] or '')
+			return opts.sr
+		end
+	end
+	return nil
+end
+
 mp.register_script_message('set', function(text)
 	local value = tonumber(text)
 	if not value then
@@ -401,6 +506,8 @@ mp.register_script_message('set', function(text)
 	end
 
 	multi = math.max(MIN_MULTI, math.min(chain_cap(), clamp(value)))
+	-- 选了插帧倍数 = 恢复插帧；仅超分模式让位
+	sr_only = false
 	save_state()
 	apply_now()
 	mp.osd_message(describe(), 2)
@@ -459,6 +566,68 @@ for _, key in ipairs(EXTRA_ORDER) do
 	end)
 end
 
+-- DLSS 超分：`sr 2x` / `sr 1.5x` / `sr 1080p` / `sr clear`，后缀 only = 仅超分。
+-- 目标写法由 vpy 侧（FRAMEGEN_SR_SIZE）按源尺寸折算成绝对像素；这里只负责落盘与注入。
+mp.register_script_message('sr', function(text)
+	local body = tostring(text or ''):gsub('^%s+', ''):gsub('%s+$', '')
+	local before = chain_sr()
+	local only = false
+	if body:match('%s+only$') then
+		only = true
+		body = body:gsub('%s+only$', '')
+	end
+	if body == '' or body == 'clear' or body == 'off' then
+		sr = nil
+		sr_only = false
+	else
+		if not body:match('^%d') then
+			mp.osd_message('超分：无效目标 ' .. body, 2)
+			return
+		end
+		sr = body
+		sr_only = only
+	end
+	if sr and not has_dlssg() then
+		-- 一键启用：链上没有 DLSS 预设时先套用默认脚本，观察者随后注入 sr
+		mp.command('set hwdec auto-copy')
+		local ok, result = pcall(mp.command, 'vf set vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"')
+		if not ok or result == false then
+			msg.warn('套用 DLSS 预设失败: ' .. tostring(result or 'vf 写入被拒绝'))
+			mp.osd_message('超分：找不到 DLSS 预设脚本', 2)
+			return
+		end
+	end
+	save_state()
+	apply_now()
+	local text = describe()
+	-- SR 会话是进程级单例：播放中换目标/开关超分要重启才稳妥
+	if before ~= sr and (before or sr) then
+		text = text .. '；超分改动需重启 mpv 生效'
+	end
+	mp.osd_message(text, 3)
+end)
+
+-- 超分顺序：0 = 先超分再插帧（零拷贝），1 = 先插帧再超分；clear = 默认 0
+mp.register_script_message('sro', function(text)
+	if text == 'clear' or text == '' then
+		sro = nil
+	else
+		local value = tonumber(text)
+		if value ~= 0 and value ~= 1 then
+			mp.osd_message('超分顺序：无效参数 ' .. tostring(text), 2)
+			return
+		end
+		sro = value
+	end
+	save_state()
+	apply_now()
+	local text = describe()
+	if sr and has_dlssg() then
+		text = text .. '；超分改动需重启 mpv 生效'
+	end
+	mp.osd_message(text, 3)
+end)
+
 -- 原生滤镜的套用：菜单命令把 vf 规格（playkit:param=value:…）发过来，这里连同当前
 -- 倍数一次写进 `vf set`，所以引擎只初始化一次。规格里不带 multi（带了也以这里为准）。
 mp.register_script_message('native', function(spec)
@@ -501,7 +670,7 @@ end)
 -- 预设套用时补上同一个值：menu.conf / 键位都是 `vf set vapoursynth=…`，
 -- 命令本身不带倍数，由这里统一注入
 mp.observe_property('vf', 'native', function(_, chain)
-	if applying or not (multi or log ~= nil or extras.cut or extras.dup or extras.mode)
+	if applying or not (multi or log ~= nil or sr or extras.cut or extras.dup or extras.mode)
 		or type(chain) ~= 'table' then
 		return
 	end
@@ -521,4 +690,7 @@ for _, key in ipairs(EXTRA_ORDER) do
 	if extras[key] ~= nil then
 		msg.info(('启动时恢复%s设定 %s'):format(EXTRA_LABELS[key], extra_text(key, extras[key])))
 	end
+end
+if sr then
+	msg.info(('启动时恢复超分设定 %s%s'):format(sr, sr_only and '（仅超分）' or ''))
 end

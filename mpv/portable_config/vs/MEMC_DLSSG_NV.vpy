@@ -13,15 +13,22 @@ import k7sfunc as k7f
 Multi = 3
 Scene = 0.12
 Dup = 0.005
+Sr = ""
+Sr_Order = 0
 Gpu = None
 Pre_H = 0
 Preset = "a"
 Log = False
 Stats = False
-## <2|3|4|5|6> 整数，帧率倍数；每对相邻源帧插 Multi-1 张
+## <1|2|3|4|5|6> 整数，帧率倍数；每对相邻源帧插 Multi-1 张
+##   1 = 只超分不插帧，必须同时给 Sr（超分目标）
 ## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
 ##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
 ## 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧、跳过引擎；0 关闭
+## 字符串，超分目标：2x / 1.5x / 1080p / 4k / 1920x1080；空 = 不超分
+##   只放大不缩小，目标必须大于源；具体像素由模块按源尺寸折算
+## 整数，超分位置：0 = 先超分再插帧（零拷贝）；1 = 先插帧再超分
+##   Multi=1 时没有插帧，这一项不起作用，也不要给
 ## 整数，使用的显卡序号，0 为排序一号；None 跟随 sm86 代理在安装时选中的那张卡（多显卡机器推荐）
 ## 整数，>0 时先把源预缩到这个高度再补帧（4K 6× 显存吃紧时可填 1080）
 ## <a|c> DLSS-G 模型预设（插件进程内固定，只能重建滤镜才换档）
@@ -40,7 +47,7 @@ out = k7f.FRAMEGEN_VPY(
 	video_in, __file__, engine="vdlssg", fps_in=container_fps,
 	user_data=globals().get("user_data"),
 	multi=Multi, scene=Scene, duplicate=Dup, preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
-	stats=Stats,
+	sr=Sr, sr_order=Sr_Order, stats=Stats,
 )
 
 out.set_output()

@@ -1050,6 +1050,23 @@ local reopen_suppressed = false
 -- kind='local' 用该层引擎自己的桶。
 local ON_OFF = { { '关', '0' }, { '开', '1' } }
 
+-- DLSS 超分：直接菜单（menu.conf）只放关闭与简单倍率，这里补上「仅超分」与顺序。
+-- 值直接发给 k7f_multi（它是超分状态的唯一所有者），面板不存这些键。
+local SR_CHOICES = {
+    { '关闭', 'clear' },
+    { '1.5×', '1.5x' },
+    { '2×', '2x' },
+    { '仅超分 1.5×', '1.5x only' },
+    { '仅超分 2×', '2x only' },
+}
+local SRO_CHOICES = { { '先超分再插帧', '0' }, { '先插帧再超分', '1' } }
+
+-- 读 k7f_multi 落盘的状态（只读，用于显示当前值；改值走 script-message）
+local function multi_state()
+    local data = B.read_json(resolve_path('~~/_cache/k7f_multi.json'))
+    return type(data) == 'table' and data or {}
+end
+
 local function stack_choices(key)
     if key == 'framegen' then return FRAMEGEN_CHOICES end
     return ON_OFF
@@ -1098,6 +1115,26 @@ local function menu_entries()
         end
     end
 
+    -- DLSS 超分：直接菜单只给关闭/倍率，这里补「仅超分」与 sr_order。
+    -- 值不存进面板状态，直接转给 k7f_multi（它落盘并注入当前链）。
+    local fg = present.framegen
+    if fg and fg.def.engine == 'vdlssg' then
+        local st = multi_state()
+        local sr = tostring(st.sr or '')
+        items[#items + 1] = {
+            kind = 'action', message = 'sr',
+            p = { name = 'DLSS 超分', choices = SR_CHOICES },
+            text = ('DLSS 超分：%s'):format(
+                sr == '' and '关闭' or (sr .. (st.sr_only and '（仅超分）' or ''))),
+        }
+        items[#items + 1] = {
+            kind = 'action', message = 'sro',
+            p = { name = '超分顺序', choices = SRO_CHOICES },
+            text = ('超分顺序：%s'):format(
+                tonumber(st.sro) == 1 and '先插帧后超分' or '先超分后插帧'),
+        }
+    end
+
     return items
 end
 
@@ -1106,6 +1143,14 @@ local function value_of(item)
         return ensure_bucket(STACK_KEY)[item.key]
     elseif item.kind == 'global' then
         return gst()[item.p.key]
+    elseif item.kind == 'action' then
+        local st = multi_state()
+        if item.message == 'sr' then
+            local sr = tostring(st.sr or '')
+            if sr == '' then return 'clear' end
+            return sr .. (st.sr_only and ' only' or '')
+        end
+        return tonumber(st.sro) == 1 and '1' or '0'
     end
     return ensure_bucket(item.entry.name or '')[item.p.key]
 end
@@ -1140,8 +1185,14 @@ local function open_value_menu(item)
         default_item = default_item,
         submit = function(index)
             submitted = true
-            set_value(item, values[index])
-            queue_apply()
+            if item.kind == 'action' then
+                -- 超分状态归 k7f_multi：面板只转一条消息，不走 queue_apply
+                -- （单层预设时 apply() 本来就会早退）
+                mp.commandv('script-message-to', 'k7f_multi', item.message, values[index])
+            else
+                set_value(item, values[index])
+                queue_apply()
+            end
             mp.add_timeout(0.05, open_param_menu)
         end,
         -- Esc 关掉取值这一层时回到参数列表，而不是把整个面板收掉；
