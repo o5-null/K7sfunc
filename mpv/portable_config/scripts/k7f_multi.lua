@@ -39,7 +39,7 @@ vf_playkit 只在滤镜创建时读取它们，所以这些改动和倍数一样
   script-message-to k7f_multi sro 1          （0 先超分再插帧 / 1 先插帧再超分 / clear 默认 0）
   script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
 
-超分只对 DLSS（MEMC_DLSSG_NV.vpy）生效；打开超分时如果链上没有 DLSS 预设，
+超分只对 DLSS-G（MEMC_DLSSG_NV.vpy）生效；打开超分时如果链上没有 DLSS-G 预设，
 会先套用一次 `~~/vs/MEMC_DLSSG_NV.vpy`，所以菜单里点一下就能开始。
 ]]
 
@@ -236,7 +236,7 @@ local function save_state()
 end
 
 -- vpy 的能力上限：按 vf 参数里 file 的文件名查表。
--- 叠层脚本（MIX_AJI.vpy）按它 user-data 里的补帧引擎取上限。
+-- 叠加脚本（MIX_AJI.vpy）按它 user-data 里的补帧引擎取上限。
 local function vpy_cap(script, ud_text)
 	local name = tostring(script or ''):gsub('\\', '/'):match('([^/]+)$') or ''
 	if name == 'MIX_AJI.vpy' then
@@ -273,9 +273,9 @@ local function script_name(file)
 	return tostring(file or ''):gsub('\\', '/'):match('([^/]+)$') or ''
 end
 
--- 在 user-data 里写入/去掉 multi（以及 DLSSG 的 sr/sr_order），其它键保留；
+-- 在 user-data 里写入/去掉 multi（以及 DLSS-G 的 sr/sr_order），其它键保留；
 -- 固定顺序 multi → sr → sr_order → 其余按字母，结果稳定，重复套用不会反复重建滤镜。
--- manage_sr 只有 DLSSG 脚本才为真：别的 vpy 即使写了 sr 也不归这里管。
+-- manage_sr 只有 DLSS-G 脚本才为真：别的 vpy 即使写了 sr 也不归这里管。
 local function with_multi(text, value, sr_value, sr_order_value, manage_sr)
 	local opts = B.parse_user_data(text)
 	opts.multi = value and tostring(value) or nil
@@ -466,7 +466,7 @@ local function describe()
 	return text
 end
 
--- 链上有没有 DLSS 预设：超分只注入 MEMC_DLSSG_NV.vpy
+-- 链上有没有 DLSS-G 预设：超分只注入 MEMC_DLSSG_NV.vpy
 local function has_dlssg()
 	local chain = mp.get_property_native('vf')
 	if type(chain) ~= 'table' then

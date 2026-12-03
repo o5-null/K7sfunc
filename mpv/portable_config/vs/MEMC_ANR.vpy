@@ -1,7 +1,7 @@
-### ANR 补帧（Apex Neural Rendering）—— 自备引擎包
+### ANR 补帧（Apex Neural Rendering）
 ### 依赖：vs-plugins\vanr.dll + ANR 引擎包（含 nr_fg.ini 的目录）
-### 引擎包按许可不随发行包分发：把 Apex Neural Rendering FG 的安装目录放到
-###   vs-plugins\anr\（nr_fg.ini 直接在该目录下），或用 VANR_PROXY_DIR 指定路径
+### 引擎包随 vs-framegen 的 release 放在 vs-plugins\anr\（nr_fg.ini 直接在该目录下），
+###   或用 VANR_PROXY_DIR 指定路径；上游包无 LICENSE/NOTICE，再分发请自行确认授权
 ### 用法：vf set vapoursynth="~~/vs/MEMC_ANR.vpy"
 ### 特点：直接在相邻两帧之间插 Multi-1 张，输出帧率 = 源帧率 × Multi（2..6×）
 

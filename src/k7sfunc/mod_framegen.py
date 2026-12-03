@@ -29,7 +29,7 @@ FRAMEGEN_ENGINES = {
 	"vvfg" : {"name" : "VFG", "multi" : [2, 3, 4, 5, 6, 7, 8]},
 	"vfsr4" : {"name" : "FSR4", "multi" : [2]},
 	# ANR 的上限来自引擎包（nr_fg.ini 的 max_generated=5 → 6×）；
-	# 插件 vanr.dll 由 vs-framegen 发行，引擎包按许可由用户自备
+	# vs-framegen 的 release 带 vanr.dll 与 anr\ 引擎包（上游包无 LICENSE/NOTICE）
 	"vanr" : {"name" : "ANR", "multi" : [2, 3, 4, 5, 6]},
 	# 这里只登记倍率范围，给 mod_vpy 的参数解析用；aji 不走 FRAMEGEN_HUB
 	# （插件函数是 vsaji.Rife，宿主由 mod_aji.RIFE_AJI 负责）
@@ -317,7 +317,7 @@ def FSR4(
 	)
 
 ##################################################
-## 帧生成补帧 ANR (Apex Neural Rendering，自备引擎包)
+## 帧生成补帧 ANR (Apex Neural Rendering，引擎包随 release，上游无 LICENSE/NOTICE)
 ##################################################
 
 def ANR(

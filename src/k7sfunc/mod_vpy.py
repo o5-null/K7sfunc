@@ -99,7 +99,7 @@ _FRAMEGEN_SCRIPT_LABELS = {
 
 ## OSD 上行报告的前缀（沿用旧脚本文案，mpv 侧直接显示）
 _FRAMEGEN_TITLES = {
-	"vdlssg" : "DLSSG",
+	"vdlssg" : "DLSS-G",
 	"vxessfg" : "XeSS-FG",
 	"vvfg" : "VFG",
 	"vfsr4" : "FSR4",
@@ -787,7 +787,7 @@ def VPY_PUBLISH(
 	"""把实际生效的参数写到 `<script_file>.k7f.json`（原子替换）。
 
 	参数：
-		title    OSD 前缀，如 "DLSSG"
+		title    OSD 前缀，如 "DLSS-G"
 		engine   实际使用的引擎，如 "vdlssg"
 		params   实际生效的参数字典（JSON 可序列化）
 		summary  一行摘要；省略时用 `k=v · k=v` 自动拼
@@ -1709,7 +1709,7 @@ def AJI_STACK_PUBLISH(
 
 	VPY_PUBLISH(
 		script_file,
-		title="叠层-AJI（%s）" % "+".join(labels),
+		title="叠加-AJI（%s）" % "+".join(labels),
 		engine="vaji_stack",
 		params=params,
 		summary=" / ".join(parts),

@@ -227,3 +227,8 @@ TensorRT-RTX 构建（`core.trt_rtx`，`vstrt_rtx.dll`）。两者接口相近�
 ## 许可
 
 上游 `src/` 为 GPL-3.0-or-later，其他部分 MIT；本 fork 新增文件沿用同一规则。
+
+## 工作约定
+
+- 用户可见文案（菜单、OSD、日志、文档）遵循父目录 `..\AGENT.md` 的「文案与术语（全局）」：
+  引擎显示名与预设标签不另起写法，代码标识（`vdlssg`、`MEMC_DLSSG_NV.vpy` 等）不改名。

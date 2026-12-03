@@ -20,13 +20,13 @@ mpv 会把它作为全局变量 user_data 注入脚本（默认空串；mpv 每�
 
 面板结构：一个面板自动跟随当前滤镜——**全局项固定在上**（倍数/阈值/显卡/日志/
 耗时显示/RIFE 模型/ensemble/推理后端/超分模型/时序模型），**各层专属项在下**
-（DLSSG 的预设、VFG 的档位、FSR4 的相机运动、aj i 的预缩高度等）。
+（DLSS-G 的预设、VFG 的档位、FSR4 的相机运动、RIFE-AJI 的预缩高度等）。
 全局项存一份，应用到所有层；每层按其引擎的键名映射（见 ENGINE_GLOBAL）。
 
     vdlssg  multi scene duplicate preset pre_h device log stats
     vxessfg multi scene duplicate pre_h device log stats
     vvfg    multi mode scene duplicate pre_h device log stats
-    vanr    multi scene duplicate proxy_dir pre_h device log stats   （自备引擎包，2..6×）
+    vanr    multi scene duplicate proxy_dir pre_h device log stats   （ANR，引擎包随 release，2..6×）
     vfsr4   camera scene duplicate pre_h device log stats        （固定 2×，没有 multi）
     vaji    multi scene rife_model ensemble backend pre_h device log stats
     vaji_upscale  upscale_model backend device log stats
@@ -135,7 +135,7 @@ end
 
 local ENGINES = {
     ['memc_dlssg_nv.vpy'] = {
-        title = 'DLSSG', engine = 'vdlssg', layer = 'framegen',
+        title = 'DLSS-G', engine = 'vdlssg', layer = 'framegen',
         script = '~~/vs/MEMC_DLSSG_NV.vpy',
         multi = { 2, 3, 4, 5, 6 }, default_multi = '3',
         preset = true,
@@ -179,7 +179,7 @@ local ENGINES = {
     },
     -- 叠加脚本本身（链上一个条目承载三层）
     ['mix_aji.vpy'] = {
-        title = '叠层', engine = 'stack', layer = 'stack',
+        title = '叠加', engine = 'stack', layer = 'stack',
         script = STACK_SCRIPT,
     },
 }
@@ -200,7 +200,7 @@ local FRAMEGEN_SCRIPTS = {
     vfsr4   = 'memc_fsr4.vpy',
 }
 local FRAMEGEN_CHOICES = {
-    { '关', 'off' }, { 'RIFE-AJI', 'vaji' }, { 'DLSSG', 'vdlssg' },
+    { '关', 'off' }, { 'RIFE-AJI', 'vaji' }, { 'DLSS-G', 'vdlssg' },
     { 'XeSS-FG', 'vxessfg' }, { 'VFG', 'vvfg' }, { 'ANR', 'vanr' }, { 'FSR4', 'vfsr4' },
 }
 
@@ -619,7 +619,7 @@ local function refresh_present()
 end
 
 -- 链上没有叠加脚本时，present 以链上的单层脚本为准（叠加状态不动）。
--- 单层预设（Dlss/XeSS-FG/VFG/FSR4）是直接 `vf set` 上链的，面板只跟随它，
+-- 单层预设（DLSS-G/XeSS-FG/VFG/FSR4）是直接 `vf set` 上链的，面板只跟随它，
 -- 既不按落盘的叠加状态重建，也不把它的参数写回叠加桶。
 local function present_from_chain(found)
     present = {}
@@ -734,7 +734,7 @@ local function apply(silent)
     if stages ~= '' then
         new_entry = {
             name = 'vapoursynth',
-            label = '叠层-AJI',
+            label = '叠加-AJI',
             params = { file = resolve_path(STACK_SCRIPT), ['user-data'] = ud },
         }
     end
@@ -1045,7 +1045,7 @@ local open_param_menu  -- 前向声明：选择完数值后要回到这里
 -- 外面主动关面板（script-message close）时不要又被 closed 回调拉起来
 local reopen_suppressed = false
 
--- 面板条目：叠层开关（选层）+ 全局段 + 每层专属段。
+-- 面板条目：叠加开关（选层）+ 全局段 + 每层专属段。
 -- kind='stack' 用 STACK_KEY 桶（切层/切引擎只重建同一条滤镜），kind='global' 用全局桶，
 -- kind='local' 用该层引擎自己的桶。
 local ON_OFF = { { '关', '0' }, { '开', '1' } }
@@ -1250,7 +1250,7 @@ local function find_global(key)
     return nil
 end
 
--- 改全局项；也可直接写层专属键（写到主层），或写叠层开关（framegen/upscale/tfix/stages）
+-- 改全局项；也可直接写层专属键（写到主层），或写叠加开关（framegen/upscale/tfix/stages）
 local function set_by_key(key, value)
     local g = find_global(key)
     if g then
@@ -1423,7 +1423,7 @@ mp.observe_property('vf', 'none', function()
         -- 链上没有叠加脚本：以链为准。
         -- 不能按落盘的叠加状态重建：`vf clr ""`（VS 滤镜 > 清空）清掉链后，
         -- 上一次的叠加状态还在，观察器会立刻把 MIX_AJI 加回来，用户看到的是
-        -- 「清空无效」；同理，先点过 aji 预设再点单层预设（Dlss/VFG/FSR4 等），
+        -- 「清空无效」；同理，先点过 aji 预设再点单层预设（DLSS-G/VFG/FSR4 等），
         -- 单层滤镜也会被同一条重建覆盖掉，表现为「补帧不生效且日志没有报错」。
         present_from_chain(found)
         -- 预设切换的第一步是 `vf set ""`，它的属性回调可能晚于 `set stages ...`
@@ -1486,7 +1486,7 @@ do
     if #found == 0 then
         local fallback = engine_name(o.script)
         if not fallback then
-            msg.warn('k7f_vpypar-script 不是已知脚本，按 DLSSG 处理：' .. tostring(o.script))
+            msg.warn('k7f_vpypar-script 不是已知脚本，按 DLSS-G 处理：' .. tostring(o.script))
             fallback = 'memc_dlssg_nv.vpy'
         end
         if ENGINES[fallback] then

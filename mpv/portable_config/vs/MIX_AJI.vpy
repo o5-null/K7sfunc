@@ -1,5 +1,5 @@
-### 叠层脚本（补帧 → 超分 → 时序）—— N 卡专用
-### 补帧层可以选 vs-framegen（DLSSG / XeSS-FG / VFG / FSR4）或 AJI 的 RIFE
+### 叠加脚本（补帧 → 超分 → 时序）—— N 卡专用
+### 补帧层可以选 vs-framegen（DLSS-G / XeSS-FG / VFG / FSR4）或 AJI 的 RIFE
 ### 依赖：vs-plugins\vsaji.dll + vs-plugins\aji\（构建见 docs\k7-aji-rife.md）
 ### 用法：vf set vapoursynth="~~/vs/MIX_AJI.vpy":user-data="stages=fut"
 ### 为什么是一个脚本：mpv 的 vf_vapoursynth 同时只允许一个实例
