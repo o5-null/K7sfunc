@@ -186,7 +186,7 @@ def FRAMEGEN_HUB(
 def DLSSG_NV(
 	input : vs.VideoNode,
 	multi : typing.Literal[1, 2, 3, 4, 5, 6] = 2,
-	scene_threshold : float = 0.25,
+	scene_threshold : float = 0.12,
 	camera : typing.Literal[0, 1, 2, 3] = 0,
 	fps_in : float = 23.976,
 	gpu : typing.Optional[int] = None,
@@ -227,7 +227,7 @@ def DLSSG_NV(
 def XESSFG_NV(
 	input : vs.VideoNode,
 	multi : typing.Literal[2] = 2,
-	scene_threshold : float = 0.25,
+	scene_threshold : float = 0.12,
 	camera : typing.Literal[0, 1, 2, 3] = 0,
 	fps_in : float = 23.976,
 	gpu : typing.Optional[int] = None,
@@ -258,7 +258,7 @@ def XESSFG_NV(
 def VFG_NV(
 	input : vs.VideoNode,
 	multi : typing.Literal[2, 3, 4, 5, 6, 7, 8] = 2,
-	scene_threshold : float = 0.25,
+	scene_threshold : float = 0.12,
 	mode : typing.Literal[0, 1, 2] = 1,
 	camera : typing.Literal[0, 1, 2, 3] = 0,
 	fps_in : float = 23.976,
@@ -293,7 +293,7 @@ def VFG_NV(
 def FSR4(
 	input : vs.VideoNode,
 	multi : typing.Literal[2] = 2,
-	scene_threshold : float = 0.25,
+	scene_threshold : float = 0.12,
 	camera : int = 0,
 	fps_in : float = 23.976,
 	gpu : typing.Optional[int] = None,
