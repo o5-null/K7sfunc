@@ -152,7 +152,15 @@ def _warn(message : str) -> None :
 	if message in _warned :
 		return
 	_warned.add(message)
-	print(f"[vpy] {message}", flush=True)
+	## mpv.exe 是 GUI 子系统进程：sys.stdout 存在但 flush 会抛 OSError(22)，
+	## 写控制台只能尽力而为，不能反过来把构图打断
+	stream = _console_stream()
+	if stream is None :
+		return
+	try :
+		print(f"[vpy] {message}", file = stream, flush = True)
+	except OSError :
+		pass
 
 
 ##################################################
