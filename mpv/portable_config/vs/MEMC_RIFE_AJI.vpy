@@ -12,6 +12,7 @@ import k7sfunc as k7f
 ############
 
 Multi = 2
+Resident = 0     # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
 Scene = 0.150
 Model = "4.14"
 Ensemble = False
@@ -38,7 +39,7 @@ Stats = False
 out = k7f.FRAMEGEN_VPY(
 	video_in, __file__, engine="vaji", fps_in=container_fps,
 	user_data=globals().get("user_data"),
-	multi=Multi, scene=Scene, model=Model, ensemble=Ensemble, backend=Backend,
+	multi=Multi, resident=Resident, scene=Scene, model=Model, ensemble=Ensemble, backend=Backend,
 	pre_h=Pre_H, gpu=Gpu, log=Log, stats=Stats,
 )
 

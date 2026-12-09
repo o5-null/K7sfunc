@@ -4,6 +4,7 @@
 
 import typing
 import os
+import sys
 import vapoursynth as vs
 from ._internal import (
 	core,
@@ -20,6 +21,10 @@ from .mod_helper import (
 ##################################################
 ## RIFE补帧 AnimeJaNai (libaji)
 ##################################################
+
+## 插件签名缓存 + resident 退化提示（每个函数只提示一次）
+_AJI_PARAM_CACHE = {}
+_AJI_RESIDENT_WARNED = set()
 
 def _aji_pack_root() -> str :
 	"""播放器包根：<包根>\\Lib\\site-packages\\k7sfunc\\mod_memc.py 往上三层。
@@ -105,6 +110,41 @@ def _aji_runtime_dir() -> str :
 			return path
 	return ""
 
+def _aji_param_names(func : str) :
+	"""读 vsaji 某个函数的参数名集合；读不到返回 None（未知，交给重试兜底）。"""
+
+	key = ("vsaji", func)
+	if key not in _AJI_PARAM_CACHE :
+		params = None
+		try :
+			signature = str(getattr(getattr(core, "vsaji"), func).signature or "")
+		except Exception :
+			signature = ""
+		if signature :
+			params = set()
+			for part in signature.split(";") :
+				name = part.split(":", 1)[0].strip()
+				if name and name != "clip" :
+					params.add(name)
+		_AJI_PARAM_CACHE[key] = params
+	return _AJI_PARAM_CACHE[key]
+
+
+def _aji_resident_kwargs(func_name : str, func : str, resident : int) -> dict :
+	"""按插件签名决定要不要传 resident；旧 DLL 没有该参数时提示一次并退回 CPU。"""
+
+	if not resident :
+		return {}
+	params = _aji_param_names(func)
+	if params is not None and "resident" not in params :
+		if func not in _AJI_RESIDENT_WARNED :
+			_AJI_RESIDENT_WARNED.add(func)
+			print(f"[k7sfunc] 模块 {func_name}: vsaji 的 {func} 没有 resident 参数（旧 DLL），"
+				  f"这一段退回 CPU 路径（GPU 驻留不生效）", file=sys.stderr)
+		return {}
+	return {"resident" : int(resident)}
+
+
 def RIFE_AJI(
 	input : vs.VideoNode,
 	model : str = "4.14",
@@ -116,6 +156,7 @@ def RIFE_AJI(
 	scene_threshold : float = 0.150,
 	gpu : int = 0,
 	backend : str = "auto",
+	resident : int = 0,
 ) -> vs.VideoNode :
 
 	func_name = "RIFE_AJI"
@@ -131,6 +172,7 @@ def RIFE_AJI(
 	_validate_numeric(func_name, "scene_threshold", scene_threshold, min_val=0.0, max_val=1.0)
 	_validate_numeric(func_name, "gpu", gpu, min_val=0, int_only=True)
 	_validate_literal(func_name, "backend", backend, _AJI_BACKENDS)
+	_validate_literal(func_name, "resident", resident, [0, 1, 2])
 
 	## aji 的 factor 只有整数，非整数倍率直接拒绝（不回退到 FRAMEGEN_HUB）
 	if fps_num % fps_den != 0 :
@@ -210,7 +252,8 @@ def RIFE_AJI(
 		device=gpu,
 		scene_prop=1 if sc_mode == 1 else 0,
 		lib=os.path.join(aji_dir, "aji.dll"),
-		backend=backend)
+		backend=backend,
+		**_aji_resident_kwargs(func_name, "Rife", resident))
 
 	## 插件保持输入 fps、帧数乘 factor，必须改回真实输出帧率，否则播放成慢动作
 	output = core.std.AssumeFPS(clip=fin, fpsnum=int(round(fps_in * factor * 1e6)), fpsden=1000000)
@@ -296,16 +339,19 @@ def UPSCALE_AJI(
 	model : str = "hd_perf",
 	gpu : int = 0,
 	backend : str = "auto",
+	resident : int = 0,
 ) -> vs.VideoNode :
 	"""AnimeJaNai 超分（libaji 链，1 帧进 1 帧出，尺寸变大）。
 
 	model 用短名（hd_perf/hd_bal/hd_perf_sharp/hd_bal_sharp/sd）或完整 ONNX 名。
+	`resident=2` 要求输入是 GPU 驻留帧（链头已 GPUUpLoad），输出也留在显存。
 	"""
 
 	func_name = "UPSCALE_AJI"
 	_validate_input_clip(func_name, input)
 	_validate_numeric(func_name, "gpu", gpu, min_val=0, int_only=True)
 	_validate_literal(func_name, "backend", backend, _AJI_BACKENDS)
+	_validate_literal(func_name, "resident", resident, [0, 1, 2])
 
 	onnx_name = _aji_model_name(func_name, "model", model, _AJI_UPSCALE_MODELS)
 
@@ -331,7 +377,8 @@ def UPSCALE_AJI(
 		device=gpu,
 		fps=float(input.fps),
 		backend=backend,
-		lib=os.path.join(aji_dir, "aji.dll"))
+		lib=os.path.join(aji_dir, "aji.dll"),
+		**_aji_resident_kwargs(func_name, "Upscale", resident))
 
 def TEMPORAL_FIX_AJI(
 	input : vs.VideoNode,
@@ -340,11 +387,13 @@ def TEMPORAL_FIX_AJI(
 	before_upscale : bool = False,
 	gpu : int = 0,
 	backend : str = "auto",
+	resident : int = 0,
 ) -> vs.VideoNode :
 	"""AnimeJaNai 时序模型（temporalfix）：1 帧进 1 帧出、尺寸不变。
 
 	可以单独用，也可以叠加在任意插帧/超分结果之后（输入输出帧率、尺寸都一致）。
 	model 用 s1/s2/s3 或完整 ONNX 名；s1 是 7 帧窗（r=3），代价见 vsaji 的 README。
+	`resident=2` 要求输入是 GPU 驻留帧（链头已 GPUUpLoad），输出也留在显存。
 	"""
 
 	func_name = "TEMPORAL_FIX_AJI"
@@ -353,6 +402,7 @@ def TEMPORAL_FIX_AJI(
 	_validate_bool(func_name, "before_upscale", before_upscale)
 	_validate_numeric(func_name, "gpu", gpu, min_val=0, int_only=True)
 	_validate_literal(func_name, "backend", backend, _AJI_BACKENDS)
+	_validate_literal(func_name, "resident", resident, [0, 1, 2])
 
 	onnx_name = _aji_model_name(func_name, "model", model, _AJI_TEMPORAL_MODELS)
 
@@ -378,4 +428,5 @@ def TEMPORAL_FIX_AJI(
 		device=gpu,
 		fps=float(input.fps),
 		backend=backend,
-		lib=os.path.join(aji_dir, "aji.dll"))
+		lib=os.path.join(aji_dir, "aji.dll"),
+		**_aji_resident_kwargs(func_name, "TemporalFix", resident))

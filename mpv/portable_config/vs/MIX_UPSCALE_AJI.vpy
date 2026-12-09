@@ -14,6 +14,7 @@ Backend = "auto"
 Gpu = None
 Log = False
 Stats = False
+Resident = 0     # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
 ## <hd_perf|hd_bal|hd_perf_sharp|hd_bal_sharp|sd> 超分模型档（2×）
 ##   hd_* = HD_V3.1 系列（720p 以上源），sd = SD Compact（低分辨率动画源）
 ## <auto|conf|native|cuda|TensorRT|TensorRT-RTX> 推理后端，auto 走内置梯队
@@ -29,7 +30,7 @@ Stats = False
 out = k7f.AJI_VPY(
 	video_in, __file__, engine="vaji_upscale",
 	user_data=globals().get("user_data"),
-	model=Model, backend=Backend, gpu=Gpu, log=Log, stats=Stats,
+	model=Model, backend=Backend, gpu=Gpu, resident=Resident, log=Log, stats=Stats,
 )
 
 out.set_output()

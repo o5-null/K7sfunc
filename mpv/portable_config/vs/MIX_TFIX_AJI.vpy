@@ -17,6 +17,7 @@ Backend = "auto"
 Gpu = None
 Log = False
 Stats = False
+Resident = 0     # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
 ## <s1|s2|s3> temporalfix 模型档（s1 半径 3 = 7 帧窗；s2/s3 更大、更慢）
 ## 浮点，切镜阈值（0~1），0 关闭；快节奏素材可调到 0.2~0.3
 ## <True|False> 仅当同一条 conf 内还含超分链时才有意义（本项目把两层拆开，通常保持 False）
@@ -34,7 +35,7 @@ out = k7f.AJI_VPY(
 	video_in, __file__, engine="vaji_tfix",
 	user_data=globals().get("user_data"),
 	model=Model, scene=Scene, before_upscale=Before_Upscale,
-	backend=Backend, gpu=Gpu, log=Log, stats=Stats,
+	backend=Backend, gpu=Gpu, resident=Resident, log=Log, stats=Stats,
 )
 
 out.set_output()

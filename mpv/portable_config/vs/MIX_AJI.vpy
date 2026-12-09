@@ -34,6 +34,7 @@ Gpu = None          # 显卡序号，None 交给插件默认卡
 Pre_H = 0           # >0 时先把源预缩到这个高度再做补帧
 Log = False
 Stats = False
+Resident = 0        # <0|1|2> GPU 驻留：整条链头/尾各一次；2 仅 interop 宿主
 
 #### OSD 参数通道 ####
 # 前端（k7f_vpypar.lua）把面板选择写进 user-data：
@@ -56,12 +57,18 @@ try :
 		stages = stages.replace("f", "")
 	if "f" in stages and not framegen :
 		raise vs.Error("MIX_AJI: stages 里有 f，但 framegen 是空的")
+	resident = int(_ud.get("resident", Resident) or 0)
+	if resident not in (0, 1, 2) :
+		raise vs.Error(f"MIX_AJI: resident 只接受 0/1/2，收到 {resident!r}")
 except Exception as _exc :
 	k7f.VPY_FAIL(__file__, title="MIX-AJI", engine="stack", stage="stages", exc=_exc)
 	raise
 
 out = video_in
 last = stages[-1:] if stages else ""
+_chain = k7f.VPY_GPU_CHAIN(resident) if stages else None
+if _chain :
+	out = _chain.head(out)
 
 # 1) 补帧：fps 变 multi 倍
 if "f" in stages :
@@ -71,7 +78,7 @@ if "f" in stages :
 			user_data=globals().get("user_data"),
 			multi=Multi, scene=Scene, model=Model, ensemble=Ensemble,
 			backend=Backend, pre_h=Pre_H, gpu=Gpu, log=Log, stats=False,
-			publish=False,
+			publish=False, resident=_chain.resident if _chain else 0, stack=bool(_chain),
 		)
 	else :
 		out = k7f.FRAMEGEN_VPY(
@@ -80,6 +87,7 @@ if "f" in stages :
 			multi=Multi, scene=Scene, duplicate=Duplicate, preset=Preset,
 			mode=Mode, camera=Camera, backend=Backend, pre_h=Pre_H, gpu=Gpu,
 			log=Log, stats=False, publish=False,
+			resident=_chain.resident if _chain else 0, stack=bool(_chain),
 		)
 
 # 2) 超分：2×
@@ -88,7 +96,7 @@ if "u" in stages :
 		out, __file__, engine="vaji_upscale",
 		user_data=globals().get("user_data"),
 		model=Model_Upscale, backend=Backend, gpu=Gpu, log=Log, stats=False,
-		publish=False,
+		publish=False, resident=_chain.resident if _chain else 0, stack=bool(_chain),
 	)
 
 # 3) 时序：帧数不变
@@ -98,8 +106,11 @@ if "t" in stages :
 		user_data=globals().get("user_data"),
 		model=Model_Tfix, scene=Tfix_Scene, before_upscale=Before_Upscale,
 		backend=Backend, gpu=Gpu, log=Log, stats=(Stats and last == "t"),
-		publish=False,
+		publish=False, resident=_chain.resident if _chain else 0, stack=bool(_chain),
 	)
+
+if _chain :
+	out = _chain.tail(out)
 
 # 统一上报：一条 sidecar 描述整条链（单层时也走这里，摘要里带层名）
 if stages :
@@ -113,6 +124,7 @@ if stages :
 			"model_tfix" : Model_Tfix, "tfix_scene" : Tfix_Scene,
 			"before_upscale" : Before_Upscale, "backend" : Backend,
 			"gpu" : Gpu, "log" : Log, "stats" : Stats,
+			"resident" : _chain.resident if _chain else 0,
 		},
 		video_in=video_in,
 		out=out,

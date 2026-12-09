@@ -41,6 +41,7 @@ __all__ = [
 	"VPY_PUBLISH",
 	"VPY_FAIL",
 	"VPY_LOAD_PLUGIN",
+	"VPY_GPU_CHAIN",
 	"FRAMEGEN_VPY",
 	"AJI_VPY",
 	"AJI_VPY_OPTIONS",
@@ -61,15 +62,15 @@ STATS_INTERVAL = 0.5
 
 # 每个引擎在 vpy 里暴露哪些参数通道（决定 env / user_data 认哪些键、报告里有哪些字段）
 FRAMEGEN_VPY_OPTIONS = {
-	"vdlssg" : ("multi", "scene", "duplicate", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "log", "stats"),
-	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
-	"vvfg" : ("multi", "mode", "scene", "duplicate", "force8bit", "pre_h", "gpu", "log", "stats"),
-	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "log", "stats"),
+	"vdlssg" : ("multi", "scene", "duplicate", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "resident", "log", "stats"),
+	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
+	"vvfg" : ("multi", "mode", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
+	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "resident", "log", "stats"),
 	# ANR：引擎包由用户自备，proxy_dir 可指向 nr_fg.ini 所在目录
 	# （省略时插件按 <vanr.dll 目录>\anr 解析）
-	"vanr" : ("multi", "scene", "duplicate", "force8bit", "proxy_dir", "pre_h", "gpu", "log", "stats"),
+	"vanr" : ("multi", "scene", "duplicate", "force8bit", "proxy_dir", "pre_h", "gpu", "resident", "log", "stats"),
 	# aji 的 RIFE：没有 duplicate/camera；模型与推理后端可以现场换（重建滤镜才生效）
-	"vaji" : ("multi", "scene", "model", "ensemble", "backend", "pre_h", "gpu", "log", "stats"),
+	"vaji" : ("multi", "scene", "model", "ensemble", "backend", "pre_h", "gpu", "resident", "log", "stats"),
 }
 
 ## 插件构造函数额外接受的参数（vdlssg 的模型档、vvfg 的模型档位、vfsr4 的相机运动）
@@ -110,7 +111,7 @@ _FRAMEGEN_TITLES = {
 }
 
 ## 这几个键的取值 0 表示"关闭/不做"，属于默认状态，日志里不当作参数列出
-_FRAMEGEN_NEUTRAL = {"pre_h" : 0, "sr_order" : 0, "camera" : 0}
+_FRAMEGEN_NEUTRAL = {"pre_h" : 0, "sr_order" : 0, "camera" : 0, "resident" : 0}
 
 ## 各键的取值规则：cast(int/float/bool/str/"gpu") + 上下限（multi 的界由引擎决定）
 _FRAMEGEN_VALUE_SPECS = {
@@ -133,6 +134,8 @@ _FRAMEGEN_VALUE_SPECS = {
 	"backend" : ("text", None, None),
 	"before_upscale" : (bool, None, None),
 	"gpu" : ("gpu", 0, None),
+	# GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读
+	"resident" : (int, 0, 2),
 	# 引擎包路径：保留大小写与反斜杠，只去首尾空白
 	"proxy_dir" : ("text", None, None),
 }
@@ -911,6 +914,94 @@ def VPY_LOAD_PLUGIN(plugin_ns : str, script_file, label : str = None) -> None :
 	return None
 
 ##################################################
+## GPU 驻留：# 链头一次上传、链尾按需回读（R82 / API 4.3）
+##################################################
+
+## R82 的 GPU 上传函数名（小写 l；拼成 GPUUpLoad 会 hasattr 失败）
+_GPU_UPLOAD = "GPU" + "Upload"
+_GPU_DOWNLOAD = "GPUDownload"
+
+
+class VPY_GPU_CHAIN :
+	"""一条 vpy 链的驻留控制器：`head()` 上传一次，`tail()` 按开关回读一次。
+
+	Resident 语义（MEMC/MIX 脚本的 `Resident` 选项）：
+	    0 = 旧行为，不插任何节点
+	    1 = 链头 GPU 上传函数 + 链尾 `std.GPUDownload`
+	    2 = 链头 GPU 上传函数，链尾不回读（输出 GPU 帧，给 interop mpv /
+	        vsxexport 这类能接 GPU 帧的宿主）
+
+	叠层（超分 + 插帧 + aji）只在整条链的头尾各做一次；中间各段由
+	`FRAMEGEN_VPY(..., stack=True)` / `AJI_VPY(..., stack=True)` 只把
+	`resident=2` 传给插件，绝不逐段上下载。
+
+	核心没有 GPU 上传函数（R74 / API 4.2）时整链退回旧行为（resident=0），
+	只提示一次，不让用户拿到半残的链路。
+	"""
+
+	def __init__(self, resident : int = 0) :
+		self.resident = int(resident or 0)
+		if self.resident not in (0, 1, 2) :
+			raise vs.Error(f"Resident 只接受 0/1/2，收到 {resident!r}")
+		if self.resident and not hasattr(core.std, _GPU_UPLOAD) :
+			_warn("当前核心没有 GPU 上传函数（需要 R82 / API 4.3），Resident 已退回旧行为（0）")
+			self.resident = 0
+		if self.resident == 2 :
+			_warn("Resident=2 保留 GPU 帧输出：宿主必须能接收 GPU 帧（interop mpv + vsxexport）；"
+				  "普通 vf_vapoursynth 会在边界隐式回读或报错")
+
+	def head(self, clip) :
+		"""链头：一次上传。已是 GPU 帧时核心按原样透传（重复上传是 no-op）。"""
+
+		if not self.resident :
+			return clip
+		return getattr(core.std, _GPU_UPLOAD)(clip)
+
+	def tail(self, clip) :
+		"""链尾：Resident=1 时回读成 CPU 帧；Resident=2 原样交给宿主。"""
+
+		if self.resident != 1 :
+			return clip
+		if not hasattr(core.std, _GPU_DOWNLOAD) :
+			_warn("当前核心没有 std.GPUDownload，Resident=1 无法回读，已按 Resident=2 输出 GPU 帧")
+			return clip
+		return getattr(core.std, _GPU_DOWNLOAD)(clip)
+
+	def disable(self, clip, reason) :
+		"""插件不支持 GPU 驻留时整链退回旧行为：回读当前段并关掉后续层的 resident。"""
+
+		if self.resident :
+			_warn(reason)
+		self.resident = 0
+		if hasattr(core.std, _GPU_DOWNLOAD) and _gpu_frame(clip) :
+			return getattr(core.std, _GPU_DOWNLOAD)(clip)
+		return clip
+
+
+def _gpu_frame(clip) :
+	"""剪辑当前是否 GPU 帧；取帧失败时按 CPU 处理（只在退化路径上调用）。"""
+
+	try :
+		return bool(getattr(clip.get_frame(0), "gpu_resident", False))
+	except Exception :
+		return False
+
+
+def _plugin_params(core, plugin_info) :
+	"""从已加载滤镜的 signature 读参数名，用来判断旧 DLL 有没有 resident。"""
+
+	namespace = (plugin_info or {}).get("namespace")
+	func = (plugin_info or {}).get("func")
+	if not namespace or not func :
+		return set()
+	try :
+		signature = getattr(getattr(core, namespace), func).signature
+	except Exception :
+		return set()
+	return {part.split(":")[0] for part in signature.split(";") if part}
+
+
+##################################################
 ## 帧生成 vpy 宿主
 ##################################################
 
@@ -1023,21 +1114,28 @@ def VPY_PLUGIN_INFO(core, engine : str, func : str = "FrameGen", path = None) ->
 def _framegen_call(core, engine : str, src : vs.VideoNode, args : dict) :
 	"""建 vs-framegen 的 FrameGen 节点。
 
-	`duplicate_threshold` 是插件后加的参数（vs-framegen 0.2.2 还没有），而 vpy
-	侧没法按版本号判断。插件不认这个参数时会在构建期直接抛错，去掉它重试一次
-	即可让新旧插件都能跑；其它错误照原样抛。
+	`duplicate_threshold` 与 `resident` 都是插件后加的参数（旧 DLL 没有），
+	而 vpy 侧没法按版本号判断。插件不认这些参数时会在构建期直接抛错，
+	去掉它重试一次即可让新旧插件都能跑；其它错误照原样抛。
 	"""
 	fn = getattr(core, engine).FrameGen
-	try :
-		return fn(src, **args)
-	except vs.Error as exc :
-		if "duplicate_threshold" not in args or "duplicate_threshold" not in str(exc) :
-			raise
-		# 老插件不认这个参数：去掉重试，并说清楚为什么面板上的阈值没生效
-		_warn(f"{engine} 插件不认 duplicate_threshold，已去掉该参数重建（重复帧阈值不生效）")
-		rest = dict(args)
-		del rest["duplicate_threshold"]
-		return fn(src, **rest)
+	rest = dict(args)
+	for _ in range(3) :
+		try :
+			return fn(src, **rest)
+		except vs.Error as exc :
+			text = str(exc)
+			# 只处理“参数不认识”，别把插件的运行期报错（如 needs a GPU resident clip）也吞掉
+			dropped = next((key for key in ("duplicate_threshold", "resident")
+							if key in rest and "unknown" in text.lower() and key in text), None)
+			if not dropped :
+				raise
+			if dropped == "resident" :
+				_warn(f"{engine} 插件不认 resident，已去掉该参数重建（GPU 驻留不生效，这一段退回 CPU 路径）")
+			else :
+				_warn(f"{engine} 插件不认 duplicate_threshold，已去掉该参数重建（重复帧阈值不生效）")
+			del rest[dropped]
+	raise AssertionError("unreachable")
 
 
 _FRAMEGEN_WARNED = set()
@@ -1078,6 +1176,10 @@ def FRAMEGEN_VPY(
 	backend : str = "auto",
 	pre_h : int = 0,
 	gpu : typing.Optional[int] = None,
+	# GPU 驻留：0 旧行为 / 1 链头 GPU 上传 + 链尾 GPUDownload / 2 链头 GPU 上传、链尾不回读
+	resident : int = 0,
+	# 叠层内部使用：True = 链头/链尾已由脚本的 VPY_GPU_CHAIN 处理，这一段只传插件参数
+	stack : bool = False,
 	proxy_dir : str = "",
 	log : bool = False,
 	stats : bool = False,
@@ -1087,12 +1189,17 @@ def FRAMEGEN_VPY(
 
 	`publish=False` 时不写 sidecar（供 `MIX_AJI` 这类多阶段脚本最后统一上报）。
 
+	`resident` 是链级开关（见 `VPY_GPU_CHAIN`）：单引擎脚本直接用 0/1/2；
+	叠层脚本先用 `VPY_GPU_CHAIN` 做一次链头，再对每一层传 `stack=True`，
+	这样头尾各一次、与层数无关。
+
 	vpy 里只需要写用户选项，然后：
 
 		out = k7f.FRAMEGEN_VPY(
 			video_in, __file__, engine="vdlssg", fps_in=container_fps,
 			user_data=globals().get("user_data"),
-			multi=Multi, scene=Scene, preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
+			multi=Multi, scene=Scene, preset=Preset, pre_h=Pre_H, gpu=Gpu,
+			resident=Resident,
 		)
 
 	与 `DLSSG_NV` 等模块算子的区别：这里面向 mpv，YUV 源直接交给插件
@@ -1114,6 +1221,7 @@ def FRAMEGEN_VPY(
 		"model" : model, "ensemble" : bool(ensemble),
 		"backend" : backend,
 		"pre_h" : pre_h, "gpu" : gpu, "log" : bool(log),
+		"resident" : resident,
 		"stats" : bool(stats),
 		"proxy_dir" : proxy_dir,
 	})
@@ -1129,6 +1237,9 @@ def FRAMEGEN_VPY(
 	if engine == "vdlssg" and values["multi"] == 1 and not values["sr"] :
 		raise vs.Error("FRAMEGEN_VPY: multi=1 是“只超分不插帧”，需要同时给 sr（如 sr=2x、sr=1080p）")
 	_bind_values(values)
+	# 链级驻留：核心不支持时这里会把 resident 折回 0 并提示一次
+	chain = VPY_GPU_CHAIN(values["resident"])
+	values["resident"] = chain.resident
 	_stage_mark("resolve")
 	# 加载/重载日志：与原生滤镜的 create 日志对齐，不受 log 开关控制
 	_announce_build(script_file, _FRAMEGEN_TITLES.get(engine, engine), engine)
@@ -1144,6 +1255,9 @@ def FRAMEGEN_VPY(
 	fps = float(fps_in) if fps_in and float(fps_in) > 1.0 else input.fps
 
 	clip = input
+	# 链头一次上传：pre_h/超分/插件全部在显存里跑；叠层时由脚本的 chain.head 负责
+	if not stack :
+		clip = chain.head(clip)
 	if values["pre_h"] and clip.height > values["pre_h"] :
 		_width = int(round(clip.width * values["pre_h"] / clip.height / 2.0)) * 2
 		clip = core.resize.Bicubic(clip, width=_width, height=values["pre_h"])
@@ -1203,7 +1317,7 @@ def FRAMEGEN_VPY(
 
 	# 只传插件签名里真有的参数：老构建没有 duplicate_threshold / force8bit，新构建才有
 	plugin_info = VPY_PLUGIN_INFO(core, engine, path=plugin_path) if engine != "vaji" else None
-	declared = set(plugin_info.get("params") or ()) if plugin_info else set()
+	declared = _plugin_params(core, plugin_info) if plugin_info else set()
 	if declared :
 		# 默认值不算"用户要求"：duplicate 保持 0.005、force8bit 关时静默丢弃
 		asked = [key for key in args if key not in declared and
@@ -1214,9 +1328,20 @@ def FRAMEGEN_VPY(
 			_warn_unsupported(engine, plugin_info, asked)
 		args = {key : value for key, value in args.items() if key in declared}
 
+	# 链头已在显存上：这一段要求插件也走 GPU（resident=2），段间不再上下载。
+	# 旧 DLL 没有 resident 时按签名挡住，回读这一段并提示一次“退回 CPU”。
+	if chain.resident :
+		if declared and "resident" not in declared :
+			src = chain.disable(
+				src, "插件 %s 没有 resident 参数（旧 DLL），这一段退回 CPU 路径（GPU 驻留不生效）" % engine)
+		else :
+			args["resident"] = 2
+
 	# 明细块：dll/代理/输入格式/实际参数，等插件与参数都确定后再打，避免半途信息
-	# 首帧色彩在真实求帧时才补一行（_color_probe），init 阶段取帧会被 mpv 拒绝
-	src = _color_probe(src)
+	# 首帧色彩在真实求帧时才补一行（_color_probe），init 阶段取帧会被 mpv 拒绝。
+	# GPU 驻留段不能套 ModifyFrame：它对显存帧会做 CPU 拷贝，实测会让首帧错乱。
+	if not chain.resident :
+		src = _color_probe(src)
 	_announce_engine(engine, plugin_path, plugin_info, src, input, values)
 
 	# 建节点包含引擎/代理初始化与首帧预热，是构图耗时的大头
@@ -1236,9 +1361,21 @@ def FRAMEGEN_VPY(
 			scene_threshold=_threshold,
 			gpu=values["gpu"] if values["gpu"] is not None else 0,
 			backend=values["backend"],
+			resident=2 if chain.resident else 0,
 		)
 	else :
-		fg = _framegen_call(core, engine, src, args)
+		try :
+			fg = _framegen_call(core, engine, src, args)
+		except vs.Error as exc :
+			# 声明了 resident 但构建时没编 GPU 路径（如 vvfg_cpu.dll）：回读这一段后退回 CPU
+			text = str(exc)
+			if chain.resident and ("GPU-resident" in text or "resident=2" in text) :
+				src = chain.disable(
+					src, "插件 %s 声明了 resident 但没有 GPU 路径（旧/CPU 构建），这一段退回 CPU 路径" % engine)
+				args.pop("resident", None)
+				fg = _framegen_call(core, engine, src, args)
+			else :
+				raise
 	if stages :
 		stages.mark("framegen")
 
@@ -1253,6 +1390,9 @@ def FRAMEGEN_VPY(
 			fpsnum=int(round(fps * values["multi"] * 1e6)),
 			fpsden=1000000,
 		)
+	# 链尾一次回读：Resident=1 转回 CPU；Resident=2 原样交给能接 GPU 的宿主
+	if not stack :
+		out = chain.tail(out)
 	if stages :
 		stages.mark("fps")
 
@@ -1421,8 +1561,8 @@ def _make_stats_writer(script_file, engine : str, values : dict, fps, video_in, 
 ## 这两层都是 1 帧进 1 帧出：超分只改尺寸，时序只改像素
 ## （时序链内部会自己向前后要多帧，vpy 侧不用管）
 AJI_VPY_OPTIONS = {
-	"vaji_upscale" : ("model", "backend", "gpu", "log", "stats"),
-	"vaji_tfix" : ("model", "scene", "before_upscale", "backend", "gpu", "log", "stats"),
+	"vaji_upscale" : ("model", "backend", "gpu", "resident", "log", "stats"),
+	"vaji_tfix" : ("model", "scene", "before_upscale", "backend", "gpu", "resident", "log", "stats"),
 }
 
 ## 面板没写模型时的缺省档位（短名表见 mod_aji._AJI_UPSCALE_MODELS / _AJI_TEMPORAL_MODELS）
@@ -1496,6 +1636,10 @@ def AJI_VPY(
 	before_upscale : bool = False,
 	backend : str = "auto",
 	gpu : typing.Optional[int] = 0,
+	# GPU 驻留：0 旧行为 / 1 链头 GPU 上传 + 链尾 GPUDownload / 2 链头 GPU 上传、链尾不回读
+	resident : int = 0,
+	# 叠层内部使用：True = 链头/链尾已由脚本的 VPY_GPU_CHAIN 处理
+	stack : bool = False,
 	log : bool = False,
 	stats : bool = False,
 	publish : bool = True,
@@ -1504,12 +1648,16 @@ def AJI_VPY(
 
 	`publish=False` 时不写 sidecar（供 `MIX_AJI` 这类多阶段脚本最后统一上报）。
 
+	`resident` 与 `FRAMEGEN_VPY` 同义；叠层时由脚本统一做链头/链尾，
+	这里传 `stack=True`，本段只把 `resident=2` 交给 vsaji。
+
 	vpy 里：
 
 		out = k7f.AJI_VPY(
 			video_in, __file__, engine="vaji_upscale",
 			user_data=globals().get("user_data"),
-			model=Model, gpu=Gpu, backend=Backend, log=Log, stats=Stats,
+			model=Model, gpu=Gpu, backend=Backend, resident=Resident,
+			log=Log, stats=Stats,
 		)
 
 	engine 取 `vaji_upscale`（超分）或 `vaji_tfix`（时序）。叠在补帧之后，
@@ -1528,6 +1676,7 @@ def AJI_VPY(
 		"before_upscale" : bool(before_upscale),
 		"backend" : backend,
 		"gpu" : gpu,
+		"resident" : resident,
 		"log" : bool(log),
 		"stats" : bool(stats),
 	})
@@ -1535,6 +1684,9 @@ def AJI_VPY(
 	debug = bool(values["log"])
 	stats_on = bool(values["stats"])
 	_bind_values(values)
+	# 链级驻留：核心不支持时折回 0 并提示一次（叠层时通常已是 0）
+	chain = VPY_GPU_CHAIN(values["resident"])
+	values["resident"] = chain.resident
 	_stage_mark("resolve")
 	# 加载/重载日志：与 FRAMEGEN_VPY 同一套（超分/时序层各自算一次）
 	_announce_build(script_file, _FRAMEGEN_TITLES.get(engine, engine), engine)
@@ -1552,7 +1704,12 @@ def AJI_VPY(
 		core, "vsaji",
 		{"vaji_upscale" : "Upscale", "vaji_tfix" : "TemporalFix"}.get(engine, "Rife"))
 	# 与补帧侧同一套明细块：MIX 脚本里每层引擎各打一块，切层时一眼能对上
-	input = _color_probe(input)
+	# 链头一次上传；叠层时由脚本的 chain.head 完成
+	if not stack :
+		input = chain.head(input)
+	# GPU 驻留段不能套 ModifyFrame：它对显存帧会做 CPU 拷贝，实测会让首帧错乱
+	if not chain.resident :
+		input = _color_probe(input)
 	_announce_engine(engine, None, plugin_info, input, input, values)
 
 	# 显卡序号：面板的 auto 交给插件默认卡
@@ -1565,6 +1722,7 @@ def AJI_VPY(
 			model=values["model"],
 			gpu=device,
 			backend=values["backend"],
+			resident=2 if chain.resident else 0,
 		)
 	else :
 		out = TEMPORAL_FIX_AJI(
@@ -1574,7 +1732,11 @@ def AJI_VPY(
 			before_upscale=bool(values["before_upscale"]),
 			gpu=device,
 			backend=values["backend"],
+			resident=2 if chain.resident else 0,
 		)
+	# 链尾一次回读：Resident=1 转回 CPU；Resident=2 原样交给宿主
+	if not stack :
+		out = chain.tail(out)
 	if stages :
 		stages.mark("aji")
 
