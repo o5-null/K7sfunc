@@ -232,3 +232,10 @@ TensorRT-RTX 构建（`core.trt_rtx`，`vstrt_rtx.dll`）。两者接口相近�
 
 - 用户可见文案（菜单、OSD、日志、文档）遵循父目录 `..\AGENT.md` 的「文案与术语（全局）」：
   引擎显示名与预设标签不另起写法，代码标识（`vdlssg`、`MEMC_DLSSG_NV.vpy` 等）不改名。
+- **文档分层（硬性）**：使用说明——`Resident` 开关语义、部署、参数、FAQ、踩坑——一律写
+  [K7sfunc wiki](https://github.com/o5-null/K7sfunc/wiki)（如 `4_FrameGen_GPU驻留`）；
+  本仓库 `README.md` 保持上游原样，`doc/` 只放模块级参数参考（沿用上游 `Windows.md` / `MacOS.md` 格式），
+  `FORK.md` 只登记相对上游的改动；实现过程与实验记录留在 vs-framegen 的 `docs/` 或工作区文档。
+- **提交信息**：`type(scope): 摘要`（feat / fix / perf / refactor / docs / build / test），
+  一行说清行为变化，正文说为什么与影响面；一个提交只做一件事，不夹带无关整理。
+- 上游模块的算法与参数不改；新增能力只做追加，并在上面「相对上游的改动」表里登记。
