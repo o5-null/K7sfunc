@@ -19,6 +19,7 @@ import functools
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import typing
@@ -981,6 +982,14 @@ _DEBUG_MISSING = "???"
 ## `_DLSSGFallback` = 4 是插件的 FB_DUPLICATE（重复帧 hold）；驻留时去重已并入
 ## 节奏组，这个值只会出现在非驻留的旧内建去重路径。
 _DEBUG_FB_DUPLICATE = 4
+## 调试叠加上下文颜色（RGB 0..255）：可按状态覆盖，每个键只影响自己的背景。
+_DEBUG_COLORS = {
+	"default": (0, 255, 0),
+	"cut": (255, 255, 0),
+	"run1": (0, 255, 0),
+	"run2": (255, 255, 0),
+	"run3": (255, 165, 0),
+}
 
 
 def _debug_flag(props, key) :
@@ -1032,9 +1041,105 @@ def _debug_kind(generated, fallback) :
 	return "HOLD"
 
 
+def _debug_rgb_to_yuv(rgb, bits : int) :
+	"""RGB 0..255 → YUV 有限范围（BT.709），按位深缩放。"""
+
+	r, g, b = [max(0.0, min(255.0, float(v))) / 255.0 for v in rgb]
+	y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+	u = (b - y) / 1.8556
+	v = (r - y) / 1.5748
+	scale = float(1 << (bits - 8)) if bits > 8 else 1.0 / (1 << (8 - bits))
+	return (int(round((16.0 + 219.0 * y) * scale)),
+			int(round((128.0 + 224.0 * u) * scale)),
+			int(round((128.0 + 224.0 * v) * scale)))
+
+
+def _debug_color_planes(rgb, fmt, bits : int) :
+	"""RGB 0..255 → 当前格式每平面的值；GRAY 只取亮度。"""
+
+	maxv = (1 << bits) - 1
+	if fmt.color_family == vs.RGB :
+		values = list(rgb)
+	elif fmt.color_family == vs.GRAY :
+		r, g, b = [max(0.0, min(255.0, float(v))) for v in rgb]
+		values = [round((0.2126 * r + 0.7152 * g + 0.0722 * b) * maxv / 255.0)]
+	else :
+		values = list(_debug_rgb_to_yuv(rgb, bits))
+	return [max(0, min(maxv, int(value))) for value in values]
+
+
+class _DebugCounter :
+	"""按输出帧号累计切镜数；帧号不连续视为 seek/跳帧，计数清零。
+
+	同一帧号被重复请求时返回上一次的节点，不重复累加。FrameEval 可能乱序求值，
+	这时只能当 seek 处理；调试用足够。
+	"""
+
+	def __init__(self) :
+		self.lock = threading.Lock()
+		self.last_n = -1
+		self.count = 0
+		self.last_cut = 0
+		self.last_node = None
+
+	def update(self, n : int, cut_now : int) :
+		"""→ (累计切镜数, 复用的节点或 None, 是否复用)。"""
+
+		with self.lock :
+			if n == self.last_n and self.last_node is not None :
+				return self.count, self.last_node, True
+			if n != self.last_n + 1 :
+				self.count = 0
+				self.last_cut = 0
+			if cut_now and not self.last_cut :
+				self.count += 1
+			self.last_cut = cut_now
+			self.last_n = n
+			return self.count, None, False
+
+	def remember(self, node) :
+		with self.lock :
+			self.last_node = node
+
+
+def _debug_plain_overlay(input : vs.VideoNode, scale : int,
+						 alignment : int) -> vs.VideoNode :
+	"""颜色不可用时的回退：只画文字（不做背景色）。"""
+
+	counter = _DebugCounter()
+	cache = {}
+	lock = threading.Lock()
+
+	def _pick(n, f) :
+		props = f.props if f is not None else None
+		kind = _debug_kind(_debug_flag(props, "_DLSSGGenerated"),
+						   _debug_int(props, "_DLSSGFallback"))
+		cut_now = 1 if _debug_flag(props, "_DLSSGSceneCut") == 1 else 0
+		run = _debug_int(props, "_CadenceRun")
+		if run not in (1, 2, 3) :
+			run = None
+		count, cached, reuse = counter.update(n, cut_now)
+		if reuse :
+			return cached
+		label = _debug_label(kind if kind is not None else _DEBUG_MISSING,
+							 count, run if run is not None else "?")
+		with lock :
+			node = cache.get(label)
+		if node is None :
+			node = core.text.Text(input, label, alignment=alignment, scale=scale)
+			with lock :
+				cache[label] = node
+		counter.remember(node)
+		return node
+
+	return core.std.FrameEval(input, _pick, prop_src = [input])
+
+
 def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = None,
-					  alignment : int = 9) -> vs.VideoNode :
-	"""在帧右上角叠加调试文字：原始帧/生成帧/hold/重复、切镜、节奏组。
+					  alignment : int = 9,
+					  colors : typing.Optional[typing.Mapping[str, typing.Sequence[int]]] = None,
+					  gpu : typing.Optional[bool] = None) -> vs.VideoNode :
+	"""在帧右上角叠加调试文字：帧类型 / 切镜累计 / 节奏组，并给背景上色。
 
 	读插件写在输出帧上的属性（`fg::markFrame` + `GPU_CADENCE`）：
 
@@ -1045,19 +1150,34 @@ def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = No
 
 	第一行显示 `SRC` / `GEN` / `HOLD` / `DUP`：`GEN` 只给 fallback=0 的插帧，
 	切镜/末帧/抑制的复制标 `HOLD`，旧内建去重的复制标 `DUP`。第二行显示
-	`CUT0/1` 与 `RUN1/2/3`；驻留时去重已并入节奏，看 `RUN2/3` 即可。
-	缺属性时显示 `???` / `CUT?` / `RUN?`，不会抛错。
+	`CUT{n}` 与 `RUN1/2/3`；`n` 是**上次 seek 后**切镜点的累计数量，正常逐帧播放
+	时递增，输出帧号不连续（seek/跳帧）或后退时清零。缺属性时显示 `???` /
+	`CUT?` / `RUN?`，不会抛错。
 
-	GPU 驻留：R82 的 `text.Text` 注册为 `vnode:all`，接受显存帧、输出仍是显存帧，
-	输出仍是 GPU 帧（实测 1080p 约 1 ms/帧），不需要先 `GPUDownload`。因此本函数
-	放在 `FRAMEGEN_VPY` 之后、`set_output()` 之前即可，`Resident=2` 也不会打断驻留。
+	`colors` 是可选 dict，键 `default` / `cut` / `run1` / `run2` / `run3`，
+	值 RGB 0..255（每个键只影响自己的背景色，文字始终白色）：
 
-	实现：状态只有 4×2×3 种，预先建 24 个固定文字的 `text.Text` 节点，再用
-	`FrameEval` 按当前帧属性选一个；不要在回调里逐帧新建节点，否则节点缓存会涨。
+	    default  绿色 (0, 255, 0)
+	    cut      黄色 (255, 255, 0)   只在切镜点那一帧
+	    run1     绿色 (0, 255, 0)
+	    run2     黄色 (255, 255, 0)
+	    run3     橙色 (255, 165, 0)
 
-	调试专用：`std.Text` 的内置字体只有 Latin-1，中文会画成乱码，所以标签用
-	ASCII。`scale=None` 按帧高自动选（1080p → 3，2160p → 6）；`alignment=9`
-	是右上角（VapourSynth 的 1..9 九宫格）。
+	同一帧多个状态时优先级 cut > run3 > run2 > run1 > default。例如：
+	    VPY_DEBUG_OVERLAY(out, colors={"run3": (255, 0, 0)})
+
+	`gpu` 可选：None 时取输入第一帧的 `gpu_resident` 自动判断；vpy 里已知驻留
+	状态时显式传 `gpu=bool(Resident == 2)`，可以避免在构图阶段先求值第一帧。
+
+	颜色实现：在黑色/GRAY 参考帧上画 `text.Text`，用 `Lut` 生成背景/文字 mask，
+	再用 `MaskedMerge` 把彩色背景和白色文字合到输入上；GRAY mask 会让 YUV 的
+	U/V 也按同一形状合并，避免只染 Y。GPU 上这些 filter 都支持 vnode，实测
+	640x360 约 1.2 ms/帧；不下载帧，`Resident=2` 不打断驻留。
+
+	状态节点按 `(类型, CUT 计数, RUN)` 缓存；每出现一个新的切镜计数会新建一组
+	节点（调试专用）。`std.Text` 的内置字体只有 Latin-1，中文会画成乱码，所以
+	标签用 ASCII。`scale=None` 按帧高自动选（1080p → 3，2160p → 6）；
+	`alignment=9` 是右上角（VapourSynth 的 1..9 九宫格）。
 	"""
 
 	if not hasattr(core, "text") or not hasattr(core.text, "Text") :
@@ -1069,27 +1189,152 @@ def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = No
 		scale = max(2, min(6, int(round(input.height / 360.0))))
 	scale = max(1, int(scale))
 
-	# 已知状态各建一个节点；文字固定，节点可以复用
-	variants = {}
-	for kind in ("SRC", "GEN", "HOLD", "DUP") :
-		for cut in (0, 1) :
-			for run in (1, 2, 3) :
-				variants[(kind, cut, run)] = core.text.Text(
-					input, _debug_label(kind, cut, run),
-					alignment=alignment, scale=scale)
-	# 缺属性时单独一个节点，避免和已知状态混用
-	unknown = core.text.Text(
-		input, f"{_DEBUG_MISSING}\nCUT? RUN?", alignment=alignment, scale=scale)
+	fmt = input.format
+	if fmt is None or fmt.sample_type != vs.INTEGER :
+		_warn("调试叠加：非整数格式不支持背景色，只画文字")
+		return _debug_plain_overlay(input, scale, alignment)
+	bits = fmt.bits_per_sample
+	gray_fmt = getattr(vs, "GRAY%d" % bits, None)
+	if bits < 8 or gray_fmt is None :
+		_warn("调试叠加：当前位深不支持背景色，只画文字")
+		return _debug_plain_overlay(input, scale, alignment)
+	nframes = input.num_frames
+	if nframes <= 0 :
+		_warn("调试叠加：帧数未知，背景色需要固定参考帧，只画文字")
+		return _debug_plain_overlay(input, scale, alignment)
+
+	if gpu is None :
+		try :
+			gpu = bool(input.get_frame(0).gpu_resident)
+		except Exception :
+			gpu = False
+	else :
+		gpu = bool(gpu)
+	if gpu and not hasattr(core.std, "GPUUpload") :
+		_warn("调试叠加：GPUUpload 不可用，只画文字")
+		return _debug_plain_overlay(input, scale, alignment)
+
+	maxv = (1 << bits) - 1
+	neutral = 1 << (bits - 1)
+	box_y = (16 * maxv) // 255
+	text_y = (235 * maxv) // 255
+	mid = (box_y + text_y) // 2
+
+	if fmt.color_family == vs.YUV :
+		black_color = [0, neutral, neutral]
+	else :
+		black_color = [0] * fmt.num_planes
+	black_cpu = core.std.BlankClip(
+		width=input.width, height=input.height, format=fmt,
+		length=nframes, color=black_color)
+	gray_cpu = core.std.BlankClip(
+		width=input.width, height=input.height, format=gray_fmt,
+		length=nframes, color=0)
+	if gpu :
+		black = core.std.GPUUpload(black_cpu)
+		gray_black = core.std.GPUUpload(gray_cpu)
+	else :
+		black = black_cpu
+		gray_black = gray_cpu
+
+	cmap = dict(_DEBUG_COLORS)
+	if colors is not None :
+		if not hasattr(colors, "items") :
+			_warn("调试叠加 colors 需要 dict：键 default/cut/run1/run2/run3，值 (R,G,B)")
+		else :
+			for key, value in colors.items() :
+				if key not in cmap :
+					_warn(f"调试叠加 colors 未知键 {key!r}，已忽略；可用：{', '.join(cmap)}")
+					continue
+				try :
+					rgb = [int(item) for item in value]
+				except (TypeError, ValueError) :
+					_warn(f"调试叠加 colors[{key!r}] 需要 3 个 0..255 整数，已忽略")
+					continue
+				if len(rgb) != 3 :
+					_warn(f"调试叠加 colors[{key!r}] 需要 3 个 0..255 整数，已忽略")
+					continue
+				cmap[key] = tuple(max(0, min(255, item)) for item in rgb)
+	color_planes = {key: _debug_color_planes(value, fmt, bits)
+					for key, value in cmap.items()}
+
+	full = 1 << bits
+	lut_box = [0] * full
+	lut_box[1:mid + 1] = [maxv] * mid
+	lut_text = [0] * full
+	lut_text[mid + 1:] = [maxv] * (full - mid - 1)
+
+	def _build(kind : str, count : int, run, color_key : str) -> vs.VideoNode :
+		label = _debug_label(kind, count, run if run is not None else "?")
+		text = core.text.Text(black, label, alignment=alignment, scale=scale)
+		text_gray = core.text.Text(gray_black, label, alignment=alignment, scale=scale)
+		box_mask = core.std.Lut(text_gray, lut=lut_box, planes=[0])
+		text_mask = core.std.Lut(text_gray, lut=lut_text, planes=[0])
+
+		c = color_planes[color_key]
+		lut_y = list(range(full))
+		for i in range(mid + 1) :
+			lut_y[i] = c[0]
+		colored = core.std.Lut(text, lut=lut_y, planes=[0])
+		if fmt.color_family == vs.YUV :
+			lut_u = list(range(full)); lut_u[neutral] = c[1]
+			lut_v = list(range(full)); lut_v[neutral] = c[2]
+			colored = core.std.Lut(colored, lut=lut_u, planes=[1])
+			colored = core.std.Lut(colored, lut=lut_v, planes=[2])
+		elif fmt.color_family == vs.RGB :
+			lut_g = list(range(full))
+			lut_b = list(range(full))
+			for i in range(mid + 1) :
+				lut_g[i] = c[1]
+				lut_b[i] = c[2]
+			colored = core.std.Lut(colored, lut=lut_g, planes=[1])
+			colored = core.std.Lut(colored, lut=lut_b, planes=[2])
+
+		out = core.std.MaskedMerge(input, colored, box_mask)
+		out = core.std.MaskedMerge(out, text, text_mask)
+		return out
+
+	counter = _DebugCounter()
+	cache = {}
+	lock = threading.Lock()
 
 	def _pick(n, f) :
 		props = f.props if f is not None else None
 		kind = _debug_kind(_debug_flag(props, "_DLSSGGenerated"),
 						   _debug_int(props, "_DLSSGFallback"))
-		cut = _debug_flag(props, "_DLSSGSceneCut")
+		cut_now = 1 if _debug_flag(props, "_DLSSGSceneCut") == 1 else 0
 		run = _debug_int(props, "_CadenceRun")
-		if kind is None or cut is None or run not in (1, 2, 3) :
-			return unknown
-		return variants[(kind, cut, run)]
+		if run not in (1, 2, 3) :
+			run = None
+		count, cached, reuse = counter.update(n, cut_now)
+		if reuse :
+			return cached
+
+		if cut_now :
+			color_key = "cut"
+		elif run == 3 :
+			color_key = "run3"
+		elif run == 2 :
+			color_key = "run2"
+		elif run == 1 :
+			color_key = "run1"
+		else :
+			color_key = "default"
+
+		kind_name = kind if kind is not None else _DEBUG_MISSING
+		key = (kind_name, count, run, color_key)
+		with lock :
+			node = cache.get(key)
+		if node is None :
+			node = _build(kind_name, count, run, color_key)
+			with lock :
+				existing = cache.get(key)
+				if existing is not None :
+					node = existing
+				else :
+					cache[key] = node
+		counter.remember(node)
+		return node
 
 	return core.std.FrameEval(input, _pick, prop_src = [input])
 
