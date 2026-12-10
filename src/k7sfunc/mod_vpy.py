@@ -43,6 +43,7 @@ __all__ = [
 	"VPY_LOAD_PLUGIN",
 	"GPU_SCENE",
 	"GPU_CADENCE",
+	"VPY_DEBUG_OVERLAY",
 	"VPY_GPU_CHAIN",
 	"FRAMEGEN_VPY",
 	"AJI_VPY",
@@ -968,6 +969,110 @@ def GPU_CADENCE(input : vs.VideoNode, *, cadence_threshold : float = 0.005,
 	except vs.Error as exc :
 		_warn(f"GPU 节奏检测不可用（{exc}），按每帧独立处理")
 		return input
+
+##################################################
+## 调试叠加：# 右上角显示帧类型 / 切镜 / 去重状态（GPU 驻留可用）
+##################################################
+
+## std.Text 的内置字体只有 Latin-1：中文会被按 UTF-8 字节逐字节画成乱码，
+## 所以标签固定用 ASCII（SRC/GEN/CUT/DUP）。要中文得另装带字体的 text 插件。
+_DEBUG_MISSING = "???"
+
+
+def _debug_flag(props, key) :
+	"""帧属性 → 0/1/None；缺属性或类型不对时返回 None（显示 ?）。"""
+
+	value = props.get(key) if props is not None else None
+	if value is None :
+		return None
+	try :
+		return 1 if int(value) else 0
+	except (TypeError, ValueError) :
+		return None
+
+
+def _debug_label(kind : str, cut : int, dup : int) -> str :
+	"""一帧的调试文字：两行，第一行帧类型，第二行切镜/去重。"""
+
+	return f"{kind}\nCUT{cut} DUP{dup}"
+
+
+def _debug_kind(generated, fallback) :
+	"""`_DLSSGGenerated` + `_DLSSGFallback` → SRC / GEN / HOLD / None。
+
+	插件把"这一格不是源帧"都写成 generated=1，包括切镜/重复/末帧的 hold；
+	只有 fallback=0 才是真正插出来的帧。调试时把 hold 单独标出来，避免把
+	重复帧的复制误读成生成帧。
+	"""
+
+	if generated is None :
+		return None
+	if not generated :
+		return "SRC"
+	if fallback in (None, 0) :
+		return "GEN"
+	return "HOLD"
+
+
+def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = None,
+					  alignment : int = 9) -> vs.VideoNode :
+	"""在帧右上角叠加调试文字：原始帧/生成帧/hold、切镜、去重状态。
+
+	读插件写在输出帧上的属性（`fg::markFrame`）：
+
+	    `_DLSSGGenerated`  0 = 源帧，1 = 非源帧（插帧或 hold）
+	    `_DLSSGFallback`   0 = 无回退（真正插帧），1 切镜 / 2 抑制 / 3 末帧 / 4 重复
+	    `_DLSSGSceneCut`   该对是否被判为切镜
+	    `_DLSSGDuplicate`  该对是否被判为重复帧
+
+	第一行显示 `SRC` / `GEN` / `HOLD`：`GEN` 只给 fallback=0 的插帧，
+	切镜/重复/末帧的复制标成 `HOLD`，第二行显示 `CUT0/1` 与 `DUP0/1`。
+	缺属性时显示 `???` / `CUT?` / `DUP?`，不会抛错。
+
+	GPU 驻留：R82 的 `text.Text` 注册为 `vnode:all`，显存帧直接进、直接出，
+	输出仍是 GPU 帧（实测 1080p 约 1 ms/帧），不需要先 `GPUDownload`。因此本函数
+	放在 `FRAMEGEN_VPY` 之后、`set_output()` 之前即可，`Resident=2` 也不会打断驻留。
+
+	实现：状态只有 3×2×2 种，预先建 12 个固定文字的 `text.Text` 节点，再用
+	`FrameEval` 按当前帧属性选一个；不要在回调里逐帧新建节点，否则节点缓存会涨。
+
+	调试专用：`std.Text` 的内置字体只有 Latin-1，中文会画成乱码，所以标签用
+	ASCII。`scale=None` 按帧高自动选（1080p → 3，2160p → 6）；`alignment=9`
+	是右上角（VapourSynth 的 1..9 九宫格）。
+	"""
+
+	if not hasattr(core, "text") or not hasattr(core.text, "Text") :
+		_warn("当前核心没有 text.Text，调试叠加已跳过")
+		return input
+	if input.height <= 0 :
+		return input
+	if scale is None :
+		scale = max(2, min(6, int(round(input.height / 360.0))))
+	scale = max(1, int(scale))
+
+	# 已知状态各建一个节点；文字固定，节点可以复用
+	variants = {}
+	for kind in ("SRC", "GEN", "HOLD") :
+		for cut in (0, 1) :
+			for dup in (0, 1) :
+				variants[(kind, cut, dup)] = core.text.Text(
+					input, _debug_label(kind, cut, dup),
+					alignment=alignment, scale=scale)
+	# 缺属性时单独一个节点，避免和已知状态混用
+	unknown = core.text.Text(
+		input, f"{_DEBUG_MISSING}\nCUT? DUP?", alignment=alignment, scale=scale)
+
+	def _pick(n, f) :
+		props = f.props if f is not None else None
+		kind = _debug_kind(_debug_flag(props, "_DLSSGGenerated"),
+						   _debug_flag(props, "_DLSSGFallback"))
+		cut = _debug_flag(props, "_DLSSGSceneCut")
+		dup = _debug_flag(props, "_DLSSGDuplicate")
+		if kind is None or cut is None or dup is None :
+			return unknown
+		return variants[(kind, cut, dup)]
+
+	return core.std.FrameEval(input, _pick, prop_src = [input])
 
 ##################################################
 ## GPU 驻留：# 链头一次上传、链尾按需回读（R82 / API 4.3）
