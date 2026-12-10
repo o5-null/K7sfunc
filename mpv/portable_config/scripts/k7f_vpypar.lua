@@ -675,6 +675,51 @@ local function scan_chain()
     return list, found
 end
 
+-- 把 mpv 当前实际渲染所用的卡告诉 vpy：vpy 与 mpv 同进程，重建滤镜时写进
+-- os.environ，mod_vpy 的 Vulkan 选卡优先读它（VS_D3D11_DEVICE_LUID/UUID）。
+-- 不写的话，双卡机器上 vpy 会按核心默认「最强大设备」选卡，与 mpv VO 的卡可能不是同一张。
+--
+-- 取 --vulkan-device / --d3d11-adapter 时只认“显式指定”的值：两张同型号卡名字一样，
+-- 按名字取会拿错卡；auto 时也宁可不写，让 vpy 走代理日志/核心默认，不给错卡背书。
+local function host_device()    
+    local vulkan = mp.get_property('vulkan-device') or ''
+    local d3d11 = mp.get_property('d3d11-adapter') or ''
+    if vulkan:match('^%d+%.?%d*:') then
+        local device = vulkan:gsub('^[^:]+:', '')
+        if device:match('^0x%x+$') then
+            return 'VS_D3D11_DEVICE_LUID', device
+        end
+        local hex = device:gsub('%-', ''):lower()
+        if hex:match('^%x+$') and #hex == 32 then
+            return 'VS_D3D11_DEVICE_UUID', hex
+        end
+    end
+    if d3d11:match('^%d+%.?%d*:') then
+        local device = d3d11:gsub('^[^:]+:', '')
+        local hex = device:gsub('%-', ''):lower()
+        if hex:match('^%x+$') and #hex == 32 then
+            return 'VS_D3D11_DEVICE_UUID', hex
+        end
+    end
+    return nil
+end
+
+-- 重建滤镜前调用：把 VO 的卡写进环境。拿不到就不写，并清掉旧值，免得沿用上一次的错卡。
+local function publish_host_device()    
+    local ok, err = pcall(function()
+        local kind, value = host_device()
+        mp.set_env('VS_D3D11_DEVICE_LUID', '')
+        mp.set_env('VS_D3D11_DEVICE_UUID', '')
+        if kind and value then
+            mp.set_env(kind, value)
+            msg.verbose(('vpy 选卡：%s=%s（跟随 mpv VO）'):format(kind, value))
+        end
+    end)
+    if not ok then
+        msg.warn('写 VO 卡环境失败：' .. tostring(err))
+    end
+end
+
 -- ~~/ 在 --no-config 或未设配置目录时会展开成相对路径，这时保留原串交给 mpv
 local function resolve_path(p)
     local ex = mp.command_native({ 'expand-path', p })
@@ -771,6 +816,9 @@ local function apply(silent)
         end
     end
     if target == nil and new_entry then final[#final + 1] = new_entry end
+
+    -- 重建前先把「mpv VO 的卡」放进环境：vpy 在同一进程、同一时刻读它
+    publish_host_device()
 
     applying = true
     local ok, err = pcall(mp.set_property_native, 'vf', final)

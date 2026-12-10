@@ -1094,6 +1094,265 @@ def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = No
 	return core.std.FrameEval(input, _pick, prop_src = [input])
 
 ##################################################
+## Vulkan 选卡：# 驻留链必须和补帧引擎落在同一张卡上（R82 / API 4.3）
+##################################################
+
+## sm86 代理把内核钩子只打进一张卡，并把选择记在自身日志的 selected_luid 里；
+## 帧生成会话（D3D12/NGX）也跟着那张卡。Vulkan 默认「最强大设备」在两张同型号
+## 卡之间按枚举顺序取，和代理卡（常是有显示器输出的那张）不一致时，驻留链的
+## GPUUpload 会把帧放到另一张卡，插件随即报 different GPUs。所以这里按 LUID 对齐。
+
+_VULKAN_LUID_KEY = "VS_VULKAN_LUID"
+_vulkan_checked = False
+
+
+def _vulkan_follow_host() -> bool:
+	"""VS_VULKAN_FOLLOW_HOST=0 时退回旧的「最强大设备」选卡。
+
+	默认开启：Vulkan 选到 mpv VO 正在用的那张卡（没给就不做任何事，仍是核心默认）。
+	双卡机器上默认「最强大设备」与 VO/补帧卡不一致，GPUUpload 会把帧放错卡。
+	"""
+
+	return os.environ.get("VS_VULKAN_FOLLOW_HOST", "1") not in ("0", "false", "False", "")
+
+
+def _host_vulkan_device():
+	"""mpv 当前实际在用的卡：优先 `k7f_vpu`（mpv 侧 set_env 写的 VS_D3D11_DEVICE_*）。
+
+	返回 ("uuid", 32 位十六进制小写) 或 ("luid", int) 或 None：
+	  - mpv 侧调 apply 重建滤镜前把 VO 的卡写进环境（VS_D3D11_DEVICE_UUID / _LUID）；
+	  - 没有 k7f_vpu 或没写（如 --no-config）时退回 MPV_VULKAN_DEVICE（手动给值）。
+	"""
+
+	try :
+		from . import k7f_vpu
+	except ImportError :
+		## 打包脚本目录不在包的 python path 里时，按文件位置直接加载（容错，不打断构图）
+		k7f_vpu = _load_script_module("k7f_vpu")
+	parsed = k7f_vpu._host_vulkan_device() if k7f_vpu is not None else None
+	if parsed is not None :
+		return parsed
+	raw = os.environ.get("MPV_VULKAN_DEVICE")
+	if not raw:
+		return None
+	raw = raw.strip()
+	try:
+		if raw.startswith("0x") or raw.startswith("0X") or len(raw) <= 16:
+			value = int(raw, 16)
+			# 短值按 LUID 解析，交给下面的 CUDA 映射
+			return ("luid", value) if len(raw.lstrip("0x0X")) <= 16 else ("uuid", "%032x" % value)
+		return ("uuid", raw.lower())
+	except ValueError:
+		return None
+
+
+def _load_script_module(name : str) :
+	"""按文件名加载 k7sfunc 自带的辅助模块（`k7sfunc/scripts/`）。
+
+	k7f_vpu 随 k7sfunc 包一起发布，mpv 侧只需 set_env、不需要它；vpy 侧在这里
+	按包内相对路径加载，所以 k7sfunc 被装配到任意布局都能用。找不到返回 None。
+	"""
+
+	for root in (os.path.dirname(os.path.abspath(__file__)),
+				 os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")):
+		path = os.path.join(root, name + ".py")
+		if not os.path.isfile(path) :
+			path = os.path.join(root, name.replace(".", "_") + ".py")
+		if not os.path.isfile(path) :
+			continue
+		try :
+			import importlib.util
+			spec = importlib.util.spec_from_file_location("k7sfunc_" + name, path)
+			if spec is None or spec.loader is None :
+				continue
+			module = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(module)
+			return module
+		except Exception :
+			continue
+	return None
+
+
+def _framegen_proxy_dir(engine : str, proxy_dir : str) -> str :
+	"""引擎包目录（内含 dlssg_sm86 与 logs）：
+	显式 proxy_dir 优先，否则按插件目录的常见布局往上找。"""
+
+	if proxy_dir :
+		return proxy_dir
+	plugin_dir = os.environ.get("VDLSSG_PLUGIN_DIR") or ""
+	candidates = []
+	if plugin_dir :
+		candidates.append(os.path.join(plugin_dir, engine))
+	# 自动加载的包布局：插件在 Lib/site-packages/vapoursynth/plugins，
+	# 引擎包在包根的 vs-plugins/<engine>（插件按相对路径找引擎，k7 这里照样能定位）
+	if plugin_dir :
+		root = os.path.abspath(os.path.join(plugin_dir, "..", "..", "..", ".."))
+		candidates.append(os.path.join(root, "vs-plugins", engine))
+	for candidate in candidates :
+		try :
+			if os.path.isdir(candidate) :
+				return candidate
+		except OSError :
+			pass
+	return ""
+
+
+def _proxy_selected_luid(proxy_dir : str):
+	"""读代理日志里最新的 install 记录，返回 selected_luid（int），没有就 None。
+
+	日志只在进程退出时落盘，所以这里读到的是之前会话的记录；代理路由的卡在
+	同一套适配器下是固定的，最新一条就是答案。读失败一律当作「没有」。
+	"""
+
+	if not proxy_dir :
+		return None
+	log_path = os.path.join(proxy_dir, "dlssg_sm86", "logs", "dlssg_sm86.log")
+	try :
+		size = os.path.getsize(log_path)
+		with open(log_path, "rb") as handle :
+			# 只扫尾部：新的 install 记录总在文件末尾
+			handle.seek(max(0, size - 256 * 1024))
+			text = handle.read().decode("utf-8", "ignore")
+	except OSError :
+		return None
+	key = '"selected_luid":"0x'
+	pos = text.rfind('"event":"install"')
+	if pos < 0 :
+		return None
+	line_start = text.rfind("\n", 0, pos) + 1
+	line_end = text.find("\n", pos)
+	line = text[line_start : line_end if line_end >= 0 else len(text)]
+	value = line.find(key)
+	if value < 0 :
+		return None
+	digits = line[value + len(key) :]
+	end = 0
+	while end < len(digits) and digits[end] in "0123456789abcdefABCDEF" :
+		end += 1
+	try :
+		return int(digits[:end], 16)
+	except ValueError :
+		return None
+
+
+def _cuda_luid_to_uuid(luid : int):
+	"""用 CUDA 运行时把 LUID 映射成设备 UUID（VS 的 vulkan_devices 只给 UUID）。
+
+	CUDA 或显卡缺失时返回 None，调用方静默退回默认选卡。
+	"""
+
+	try :
+		import ctypes
+		cuda = ctypes.WinDLL("nvcuda.dll")
+		cuda.cuInit(0)
+		count = ctypes.c_int()
+		if cuda.cuDeviceGetCount(ctypes.byref(count)) != 0 :
+			return None
+		for index in range(count.value) :
+			dev = ctypes.c_int()
+			if cuda.cuDeviceGet(ctypes.byref(dev), index) != 0 :
+				continue
+			raw = (ctypes.c_char * 8)()
+			node = ctypes.c_uint()
+			if cuda.cuDeviceGetLuid(raw, ctypes.byref(node), dev) != 0 :
+				continue
+			if int.from_bytes(raw.raw, "little") != luid :
+				continue
+			uuid = (ctypes.c_char * 16)()
+			if cuda.cuDeviceGetUuid(uuid, dev) != 0 :
+				return None
+			return uuid.raw.hex()
+	except Exception :
+		return None
+	return None
+
+
+def _pin_vulkan_by_uuid(want_uuid : str, reason : str) -> bool :
+	"""把核心的 Vulkan 设备定到 UUID 对应的那张卡；成功返回 True。"""
+
+	try :
+		devices = core.vulkan_devices
+	except Exception as exc :
+		_warn(f"Vulkan 选卡：列举设备失败：{exc}")
+		return False
+	for device in devices :
+		if device.get("uuid", "").lower() == want_uuid.lower() :
+			try :
+				core.set_vulkan_device(int(device["index"]))
+				_warn(f"Vulkan 选卡：{reason} → idx {device['index']}（{device.get('name', '?')}）")
+				return True
+			except Exception as exc :
+				_warn(f"Vulkan 选卡失败（idx {device.get('index')}）：{exc}")
+				return False
+	_warn(f"Vulkan 选卡：枚举里没有 UUID {want_uuid} 对应的设备（{reason}），保持核心默认")
+	return False
+
+
+def _pin_vulkan_card(engine : str, proxy_dir : str) -> None :
+	"""第一次 GPU 构图的设备定型点上，把 Vulkan 选到与宿主/补帧引擎同一张卡。
+
+	选卡优先级（都是「跟随宿主」，只是宿主是谁不同）：
+	  1. k7f_vpu / MPV_VULKAN_DEVICE：mpv 当前 VO 实际在用的卡（最贴合「跟随 mpv」）；
+	  3. 代理日志的 selected_luid（mpv 侧通常没有 1/2 时才轮到它）；
+	  4. 都没有就保持核心默认（单卡机器上本来就没有歧义）。
+
+	只生效一次：核心的 Vulkan 设备一旦创建就不能再换，后续构图直接跳过。
+	"""
+
+	global _vulkan_checked
+	if _vulkan_checked :
+		return
+	if not hasattr(core, "vulkan_devices") or not hasattr(core, "set_vulkan_device") :
+		_vulkan_checked = True
+		return
+	_vulkan_checked = True
+	if not _vulkan_follow_host() :
+		return
+
+	# 1) 宿主 VO 的卡
+	host = _host_vulkan_device()
+	if host is not None :
+		kind, value = host
+		if kind == "uuid" :
+			if _pin_vulkan_by_uuid(value, "跟随 mpv VO（VS_D3D11_DEVICE_UUID）") :
+				return
+		else :
+			want_uuid = _cuda_luid_to_uuid(value)
+			if want_uuid is not None :
+				if _pin_vulkan_by_uuid(want_uuid, f"跟随 mpv VO（VS_D3D11_DEVICE_LUID {hex(value)}）") :
+					return
+
+	# 2) 手工/代理记录（LUID）
+	target = None
+	explicit = os.environ.get(_VULKAN_LUID_KEY)
+	if explicit :
+		try :
+			target = int(explicit, 0)
+		except ValueError :
+			_warn(f"{_VULKAN_LUID_KEY}={explicit!r} 不是合法 LUID，改读代理日志")
+	if target is None :
+		target = _proxy_selected_luid(proxy_dir)
+	if target is None :
+		index_text = os.environ.get("VS_VULKAN_DEVICE")
+		if index_text is not None :
+			try :
+				core.set_vulkan_device(int(index_text))
+				_warn(f"Vulkan 设备按序号 {index_text} 选定（宿主/代理都没给卡）")
+			except Exception as exc :
+				_warn(f"按序号选 Vulkan 设备失败：{exc}")
+		return
+
+	want_uuid = _cuda_luid_to_uuid(target)
+	if want_uuid is None :
+		# 旧记录（例如重启前写入的）里的 LUID 可能已经对不上当前适配器集合：
+		# 换设备/改启动配置都会重新分配 LUID。别盲目按陈旧记录选卡，交给核心默认。
+		_warn(f"Vulkan 选卡：CUDA 里找不到 LUID {hex(target)}（代理日志可能是旧记录），"
+			  "保持核心默认；可设 VS_VULKAN_LUID 指定正确的那张卡")
+		return
+	_pin_vulkan_by_uuid(want_uuid, f"跟随补帧引擎（代理 LUID {hex(target)}）")
+
+
+##################################################
 ## GPU 驻留：# 链头一次上传、链尾按需回读（R82 / API 4.3）
 ##################################################
 
@@ -1130,11 +1389,17 @@ class VPY_GPU_CHAIN :
 			_warn("Resident=2 保留 GPU 帧输出：宿主必须能接收 GPU 帧（interop mpv + vsxexport）；"
 				  "普通 vf_vapoursynth 会在边界隐式回读或报错")
 
-	def head(self, clip) :
-		"""链头：一次上传。已是 GPU 帧时核心按原样透传（重复上传是 no-op）。"""
+	def head(self, clip, engine : str = "", proxy_dir : str = "") :
+		"""链头：一次上传。已是 GPU 帧时核心按原样透传（重复上传是 no-op）。
+
+		第一次上传前把 Vulkan 选到补帧引擎那张卡（见 `_pin_vulkan_card`）；
+		多卡机器上不这样做，GPUUpload 会把帧放到核心默认的「最强大设备」，
+		而补帧会话在代理卡上，插件随即以 different GPUs 拒绝。
+		"""
 
 		if not self.resident :
 			return clip
+		_pin_vulkan_card(engine, proxy_dir)
 		return getattr(core.std, _GPU_UPLOAD)(clip)
 
 	def tail(self, clip) :
@@ -1439,7 +1704,7 @@ def FRAMEGEN_VPY(
 	clip = input
 	# 链头一次上传：pre_h/超分/插件全部在显存里跑；叠层时由脚本的 chain.head 负责
 	if not stack :
-		clip = chain.head(clip)
+		clip = chain.head(clip, engine, _framegen_proxy_dir(engine, values.get("proxy_dir") or ""))
 	if values["pre_h"] and clip.height > values["pre_h"] :
 		_width = int(round(clip.width * values["pre_h"] / clip.height / 2.0)) * 2
 		clip = core.resize.Bicubic(clip, width=_width, height=values["pre_h"])
@@ -1894,7 +2159,8 @@ def AJI_VPY(
 	# 与补帧侧同一套明细块：MIX 脚本里每层引擎各打一块，切层时一眼能对上
 	# 链头一次上传；叠层时由脚本的 chain.head 完成
 	if not stack :
-		input = chain.head(input)
+		# aji 走的是自己的引擎，没有代理日志，选卡按环境变量或保持核心默认
+		input = chain.head(input, engine, "")
 	# GPU 驻留段不能套 ModifyFrame：它对显存帧会做 CPU 拷贝，实测会让首帧错乱
 	if not chain.resident :
 		input = _color_probe(input)
