@@ -41,6 +41,7 @@ __all__ = [
 	"VPY_PUBLISH",
 	"VPY_FAIL",
 	"VPY_LOAD_PLUGIN",
+	"GPU_SCENE",
 	"VPY_GPU_CHAIN",
 	"FRAMEGEN_VPY",
 	"AJI_VPY",
@@ -922,6 +923,27 @@ def VPY_LOAD_PLUGIN(plugin_ns : str, script_file, label : str = None) -> None :
 	return None
 
 ##################################################
+## 场景检测：# GPU 驻留的切镜 + 重复帧检测（公用）
+##################################################
+
+def GPU_SCENE(input : vs.VideoNode, *, scene_threshold : float = 0.12,
+			  duplicate_threshold : float = 0.005, script_file = None) -> vs.VideoNode :
+	"""在显存上给每帧打切镜 / 重复帧标记，供帧生成插件读取。
+
+	输入必须是 GPU 驻留帧（`Resident` 打开后的链头输出）。返回的帧直接共享输入帧的
+	平面，只多带 `_SceneChangeNext` / `_DuplicateNext` 两个属性；检测用的
+	scene_measure 核在同一个显存分配里跑，主机只回读几十字节，像素不出显存。
+	与插件原先的内建 HOG 检测同口径，但放在 k7 这一层，vvfg / vdlssg 共用。
+	"""
+	if script_file is not None :
+		VPY_LOAD_PLUGIN("vsgpucopy", script_file, "场景检测")
+	return core.vsgpucopy.Scene(
+		input,
+		scene_threshold=float(scene_threshold),
+		duplicate_threshold=float(duplicate_threshold),
+	)
+
+##################################################
 ## GPU 驻留：# 链头一次上传、链尾按需回读（R82 / API 4.3）
 ##################################################
 
@@ -1351,6 +1373,23 @@ def FRAMEGEN_VPY(
 	if not chain.resident :
 		src = _color_probe(src)
 	_announce_engine(engine, plugin_path, plugin_info, src, input, values)
+
+	# 切镜 / 重复帧检测前移：显存里跑 scene_measure，结果写进帧属性，插件此后只读属性、
+	# 不再自己测量。仅驻留链、两个引擎、且输入仍是平面 YUV（SR 路径会先转 RGBS，跳过）时启用；
+	# 检测不可用（旧插件没编 Scene）就保留插件内建检测，不影响播放。
+	if chain.resident and engine in ("vvfg", "vdlssg") and src.format.color_family != vs.RGB :
+		_stage_mark("detect")
+		try :
+			src = GPU_SCENE(src, scene_threshold=values["scene"],
+							duplicate_threshold=values["duplicate"], script_file=script_file)
+			# 外部已给出结论：插件不再重复测量（键只在插件声明过时才存在）
+			for key in ("scene_threshold", "duplicate_threshold") :
+				if key in args :
+					args[key] = 0.0
+			if stages :
+				stages.mark("detect")
+		except vs.Error as exc :
+			_warn(f"GPU 场景检测不可用（{exc}），保留插件内建检测")
 
 	# 建节点包含引擎/代理初始化与首帧预热，是构图耗时的大头
 	_stage_mark("framegen")
