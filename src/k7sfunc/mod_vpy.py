@@ -65,9 +65,9 @@ STATS_INTERVAL = 0.5
 
 # 每个引擎在 vpy 里暴露哪些参数通道（决定 env / user_data 认哪些键、报告里有哪些字段）
 FRAMEGEN_VPY_OPTIONS = {
-	"vdlssg" : ("multi", "scene", "duplicate", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "resident", "log", "stats"),
+	"vdlssg" : ("multi", "scene", "duplicate", "cadence", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "resident", "log", "stats"),
 	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
-	"vvfg" : ("multi", "mode", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
+	"vvfg" : ("multi", "mode", "scene", "duplicate", "cadence", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
 	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "resident", "log", "stats"),
 	# ANR：引擎包由用户自备，proxy_dir 可指向 nr_fg.ini 所在目录
 	# （省略时插件按 <vanr.dll 目录>\anr 解析）
@@ -122,6 +122,7 @@ _FRAMEGEN_VALUE_SPECS = {
 	"mode" : (int, 0, 2),
 	"scene" : (float, 0.0, 1.0),
 	"duplicate" : (float, 0.0, 1.0),
+	"cadence" : (float, 0.0, 1.0),
 	"force8bit" : (bool, None, None),
 	"camera" : (int, 0, None),
 	"pre_h" : (int, 0, None),
@@ -971,12 +972,15 @@ def GPU_CADENCE(input : vs.VideoNode, *, cadence_threshold : float = 0.005,
 		return input
 
 ##################################################
-## 调试叠加：# 右上角显示帧类型 / 切镜 / 去重状态（GPU 驻留可用）
+## 调试叠加：# 右上角显示帧类型 / 切镜 / 节奏状态（GPU 驻留可用）
 ##################################################
 
 ## std.Text 的内置字体只有 Latin-1：中文会被按 UTF-8 字节逐字节画成乱码，
-## 所以标签固定用 ASCII（SRC/GEN/CUT/DUP）。要中文得另装带字体的 text 插件。
+## 所以标签固定用 ASCII（SRC/GEN/HOLD/DUP/CUT/RUN）。
 _DEBUG_MISSING = "???"
+## `_DLSSGFallback` = 4 是插件的 FB_DUPLICATE（重复帧 hold）；驻留时去重已并入
+## 节奏组，这个值只会出现在非驻留的旧内建去重路径。
+_DEBUG_FB_DUPLICATE = 4
 
 
 def _debug_flag(props, key) :
@@ -991,18 +995,30 @@ def _debug_flag(props, key) :
 		return None
 
 
-def _debug_label(kind : str, cut : int, dup : int) -> str :
-	"""一帧的调试文字：两行，第一行帧类型，第二行切镜/去重。"""
+def _debug_int(props, key) :
+	"""帧属性 → int/None；缺属性或类型不对时返回 None（显示 ?）。"""
 
-	return f"{kind}\nCUT{cut} DUP{dup}"
+	value = props.get(key) if props is not None else None
+	if value is None :
+		return None
+	try :
+		return int(value)
+	except (TypeError, ValueError) :
+		return None
+
+
+def _debug_label(kind : str, cut : int, run : int) -> str :
+	"""一帧的调试文字：两行，第一行帧类型，第二行切镜/节奏组长度。"""
+
+	return f"{kind}\nCUT{cut} RUN{run}"
 
 
 def _debug_kind(generated, fallback) :
-	"""`_DLSSGGenerated` + `_DLSSGFallback` → SRC / GEN / HOLD / None。
+	"""`_DLSSGGenerated` + `_DLSSGFallback` → SRC / GEN / HOLD / DUP / None。
 
 	插件把"这一格不是源帧"都写成 generated=1，包括切镜/重复/末帧的 hold；
-	只有 fallback=0 才是真正插出来的帧。调试时把 hold 单独标出来，避免把
-	重复帧的复制误读成生成帧。
+	fallback=0 才是真正插出来的帧，`FB_DUPLICATE`（4）单独标 `DUP`。
+	驻留时去重已并入 `GPU_CADENCE` 的节奏组，`DUP` 只会在非驻留的旧路径出现。
 	"""
 
 	if generated is None :
@@ -1011,29 +1027,32 @@ def _debug_kind(generated, fallback) :
 		return "SRC"
 	if fallback in (None, 0) :
 		return "GEN"
+	if fallback == _DEBUG_FB_DUPLICATE :
+		return "DUP"
 	return "HOLD"
 
 
 def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = None,
 					  alignment : int = 9) -> vs.VideoNode :
-	"""在帧右上角叠加调试文字：原始帧/生成帧/hold、切镜、去重状态。
+	"""在帧右上角叠加调试文字：原始帧/生成帧/hold/重复、切镜、节奏组。
 
-	读插件写在输出帧上的属性（`fg::markFrame`）：
+	读插件写在输出帧上的属性（`fg::markFrame` + `GPU_CADENCE`）：
 
 	    `_DLSSGGenerated`  0 = 源帧，1 = 非源帧（插帧或 hold）
 	    `_DLSSGFallback`   0 = 无回退（真正插帧），1 切镜 / 2 抑制 / 3 末帧 / 4 重复
 	    `_DLSSGSceneCut`   该对是否被判为切镜
-	    `_DLSSGDuplicate`  该对是否被判为重复帧
+	    `_CadenceRun`      节奏组长度：1 = 不在组内，2/3 = 一拍二/一拍三
 
-	第一行显示 `SRC` / `GEN` / `HOLD`：`GEN` 只给 fallback=0 的插帧，
-	切镜/重复/末帧的复制标成 `HOLD`，第二行显示 `CUT0/1` 与 `DUP0/1`。
-	缺属性时显示 `???` / `CUT?` / `DUP?`，不会抛错。
+	第一行显示 `SRC` / `GEN` / `HOLD` / `DUP`：`GEN` 只给 fallback=0 的插帧，
+	切镜/末帧/抑制的复制标 `HOLD`，旧内建去重的复制标 `DUP`。第二行显示
+	`CUT0/1` 与 `RUN1/2/3`；驻留时去重已并入节奏，看 `RUN2/3` 即可。
+	缺属性时显示 `???` / `CUT?` / `RUN?`，不会抛错。
 
 	GPU 驻留：R82 的 `text.Text` 注册为 `vnode:all`，接受显存帧、输出仍是显存帧，
 	输出仍是 GPU 帧（实测 1080p 约 1 ms/帧），不需要先 `GPUDownload`。因此本函数
 	放在 `FRAMEGEN_VPY` 之后、`set_output()` 之前即可，`Resident=2` 也不会打断驻留。
 
-	实现：状态只有 3×2×2 种，预先建 12 个固定文字的 `text.Text` 节点，再用
+	实现：状态只有 4×2×3 种，预先建 24 个固定文字的 `text.Text` 节点，再用
 	`FrameEval` 按当前帧属性选一个；不要在回调里逐帧新建节点，否则节点缓存会涨。
 
 	调试专用：`std.Text` 的内置字体只有 Latin-1，中文会画成乱码，所以标签用
@@ -1052,25 +1071,25 @@ def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = No
 
 	# 已知状态各建一个节点；文字固定，节点可以复用
 	variants = {}
-	for kind in ("SRC", "GEN", "HOLD") :
+	for kind in ("SRC", "GEN", "HOLD", "DUP") :
 		for cut in (0, 1) :
-			for dup in (0, 1) :
-				variants[(kind, cut, dup)] = core.text.Text(
-					input, _debug_label(kind, cut, dup),
+			for run in (1, 2, 3) :
+				variants[(kind, cut, run)] = core.text.Text(
+					input, _debug_label(kind, cut, run),
 					alignment=alignment, scale=scale)
 	# 缺属性时单独一个节点，避免和已知状态混用
 	unknown = core.text.Text(
-		input, f"{_DEBUG_MISSING}\nCUT? DUP?", alignment=alignment, scale=scale)
+		input, f"{_DEBUG_MISSING}\nCUT? RUN?", alignment=alignment, scale=scale)
 
 	def _pick(n, f) :
 		props = f.props if f is not None else None
 		kind = _debug_kind(_debug_flag(props, "_DLSSGGenerated"),
-						   _debug_flag(props, "_DLSSGFallback"))
+						   _debug_int(props, "_DLSSGFallback"))
 		cut = _debug_flag(props, "_DLSSGSceneCut")
-		dup = _debug_flag(props, "_DLSSGDuplicate")
-		if kind is None or cut is None or dup is None :
+		run = _debug_int(props, "_CadenceRun")
+		if kind is None or cut is None or run not in (1, 2, 3) :
 			return unknown
-		return variants[(kind, cut, dup)]
+		return variants[(kind, cut, run)]
 
 	return core.std.FrameEval(input, _pick, prop_src = [input])
 
@@ -1326,6 +1345,8 @@ def FRAMEGEN_VPY(
 	scene : float = 0.12,
 	# 0–1；1.0 = 全部判重复（跳过测量与引擎，只做帧率扩展），0 = 关闭检测
 	duplicate : float = 0.005,
+	# 0–1；一拍二/三的判重阈值，>0 时启用组调度（会关闭 duplicate 的整组复制）
+	cadence : float = 0.005,
 	force8bit : bool = False,
 	camera : int = 0,
 	preset : typing.Optional[str] = None,
@@ -1375,7 +1396,7 @@ def FRAMEGEN_VPY(
 		from .mod_aji import RIFE_AJI as _RIFE_AJI, _aji_load_plugin
 
 	values = _resolve_framegen_values(engine, user_data, {
-		"multi" : multi, "mode" : mode, "scene" : scene, "duplicate" : duplicate,
+		"multi" : multi, "mode" : mode, "scene" : scene, "duplicate" : duplicate, "cadence" : cadence,
 		"force8bit" : bool(force8bit),
 		"camera" : camera,
 		"preset" : preset, "sr" : sr, "sr_order" : sr_order,
@@ -1461,6 +1482,7 @@ def FRAMEGEN_VPY(
 
 	args = {"multi" : values["multi"], "scene_threshold" : values["scene"],
 			"duplicate_threshold" : values["duplicate"],
+			"cadence_threshold" : values["cadence"],
 			"log" : 1 if values["log"] else 0}
 	for key in _FRAMEGEN_PLUGIN_ARGS[engine] :
 		# camera/mode 的 0 是合法取值，不能按真假丢；其余键是"有值才传"
@@ -1470,6 +1492,11 @@ def FRAMEGEN_VPY(
 		args["gpu"] = values["gpu"]
 	if values["force8bit"] :
 		args["force8bit"] = 1
+	# 驻留时切镜/节奏检测由 k7 的 GPU 公用函数完成，插件只读帧属性：
+	# 阈值传过去也只会触发插件 warning，直接不发。
+	if chain.resident :
+		for key in ("scene_threshold", "duplicate_threshold", "cadence_threshold") :
+			args.pop(key, None)
 	if sr_target :
 		args["sr"] = sr_target
 		# multi=1 没有插帧，插件不接受 sr_order（readSuperResolution 会报错）
