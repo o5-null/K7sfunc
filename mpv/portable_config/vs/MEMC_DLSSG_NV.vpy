@@ -4,7 +4,10 @@
 ### 特点：直接在相邻两帧之间插 Multi-1 张，输出帧率 = 源帧率 × Multi
 ### 注意：真实 6× 没有真值可比，只有观感；4K 上 6× 显存放不下，跑不动
 
+import vapoursynth as vs
 import k7sfunc as k7f
+
+core = vs.core          # mpv 的 VS 上下文不注入 core
 
 ############
 # 用户选项 #
@@ -44,11 +47,20 @@ Stats = False
 #   vf set @VDLSSG:vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy":user-data="multi=4;scene=0.12;duplicate=0.005"
 # 优先级：字面量 < 环境变量（VDLSSG_*）< user_data；解析/插件定位/上行报告都在 k7f.FRAMEGEN_VPY 里
 
+clip = core.std.GPUUpload(video_in) if Resident else video_in
+# 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
+clip = k7f.GPU_SCENE(clip, scene=Scene, script_file=__file__) if Resident else clip
+# 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
+clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
+
 out = k7f.FRAMEGEN_VPY(
-	video_in, __file__, engine="vdlssg", fps_in=container_fps,
+	clip, __file__, engine="vdlssg", fps_in=container_fps,
 	user_data=globals().get("user_data"),
-	multi=Multi, resident=Resident, scene=Scene, duplicate=Dup, preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
+	multi=Multi, resident=Resident, scene=Scene, duplicate=0 if Resident else Dup,
+	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
 	sr=Sr, sr_order=Sr_Order, stats=Stats,
+	stack=bool(Resident),
 )
+out = core.std.GPUDownload(out) if Resident == 1 else out
 
 out.set_output()
