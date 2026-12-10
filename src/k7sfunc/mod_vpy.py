@@ -1029,7 +1029,7 @@ def VPY_DEBUG_OVERLAY(input : vs.VideoNode, *, scale : typing.Optional[int] = No
 	切镜/重复/末帧的复制标成 `HOLD`，第二行显示 `CUT0/1` 与 `DUP0/1`。
 	缺属性时显示 `???` / `CUT?` / `DUP?`，不会抛错。
 
-	GPU 驻留：R82 的 `text.Text` 注册为 `vnode:all`，显存帧直接进、直接出，
+	GPU 驻留：R82 的 `text.Text` 注册为 `vnode:all`，接受显存帧、输出仍是显存帧，
 	输出仍是 GPU 帧（实测 1080p 约 1 ms/帧），不需要先 `GPUDownload`。因此本函数
 	放在 `FRAMEGEN_VPY` 之后、`set_output()` 之前即可，`Resident=2` 也不会打断驻留。
 
