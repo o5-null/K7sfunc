@@ -9,7 +9,7 @@
 
 约定（与 k7f_vpypar.lua 的参数表一致，改键名要两边一起改）：
     优先级  字面量 < 环境变量 `<NS>_<KEY>` < user_data
-    键名    multi / scene / camera / preset / sr / sr_order / pre_h / gpu / log / stats
+    键名    multi / scene / camera / preset / sr / sr_order / sr_sharpness / pre_h / gpu / log / stats
 
 本模块不抛"参数非法"以外的异常：上行报告写失败只影响 OSD，不能打断播放。
 """
@@ -44,6 +44,7 @@ __all__ = [
 	"VPY_LOAD_PLUGIN",
 	"GPU_SCENE",
 	"GPU_CADENCE",
+	"color_carrier",
 	"VPY_DEBUG_OVERLAY",
 	"VPY_GPU_CHAIN",
 	"FRAMEGEN_VPY",
@@ -66,7 +67,7 @@ STATS_INTERVAL = 0.5
 
 # 每个引擎在 vpy 里暴露哪些参数通道（决定 env / user_data 认哪些键、报告里有哪些字段）
 FRAMEGEN_VPY_OPTIONS = {
-	"vdlssg" : ("multi", "scene", "duplicate", "cadence", "force8bit", "preset", "sr", "sr_order", "pre_h", "gpu", "resident", "log", "stats"),
+	"vdlssg" : ("multi", "scene", "duplicate", "cadence", "force8bit", "preset", "sr", "sr_order", "sr_sharpness", "pre_h", "gpu", "resident", "log", "stats"),
 	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
 	"vvfg" : ("multi", "mode", "scene", "duplicate", "cadence", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
 	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "resident", "log", "stats"),
@@ -115,7 +116,7 @@ _FRAMEGEN_TITLES = {
 }
 
 ## 这几个键的取值 0 表示"关闭/不做"，属于默认状态，日志里不当作参数列出
-_FRAMEGEN_NEUTRAL = {"pre_h" : 0, "sr_order" : 0, "camera" : 0, "resident" : 0}
+_FRAMEGEN_NEUTRAL = {"pre_h" : 0, "sr_order" : 1, "camera" : 0, "resident" : 0}
 
 ## 各键的取值规则：cast(int/float/bool/str/"gpu") + 上下限（multi 的界由引擎决定）
 _FRAMEGEN_VALUE_SPECS = {
@@ -130,10 +131,13 @@ _FRAMEGEN_VALUE_SPECS = {
 	"log" : (bool, None, None),
 	"stats" : (bool, None, None),
 	"preset" : (str, None, None),
-	# 超分目标：2x / 1080p / 1920x1080，按源尺寸在构图时折算成绝对像素
+	# 超分目标：1080 / h:1080 / w:1920 / h:1080,w:1920 / 1920x1080 / 2x / dlaa，
+	# 按源尺寸在构图时折算成绝对像素（上限语义，不拉伸）
 	"sr" : ("text", None, None),
 	# 0 = 先超分再插帧，1 = 先插帧再超分；multi=1（仅超分）时无效
-	"sr_order" : (int, 0, 1),
+	"sr_order" : (int, 1, 1),
+	# DLSS 锐化：-1..1，0 为运行时默认；只在 sr 生效时可用
+	"sr_sharpness" : (float, -1.0, 1.0),
 	"model" : ("text", None, None),
 	"ensemble" : (bool, None, None),
 	"backend" : ("text", None, None),
@@ -295,7 +299,77 @@ def _prop_number(props, key) :
 		return None
 
 
-def _color_desc(props) -> str :
+def color_carrier(input : vs.VideoNode, *, gpu : typing.Optional[bool] = None) -> vs.VideoNode :
+	"""把画面的色彩标识（primaries/transfer/matrix/range/chroma）钉在输出帧上。
+
+	背景：mpv 侧输入帧的属性表本来就有 `_Primaries` / `_Transfer`（vf_vapoursynth
+	用 libplacebo 的颜色参数写入），但 `_Matrix` 不写；GPU 驻留用的插件通道
+	（vsxexport → mpv 导出）根本不带属性表。于是链尾的 GPU 帧到了 VO 手里没有任何
+	色彩标识，libplacebo 按 SDR/sRGB 猜 —— 这就是"插帧开了、画面却发灰或没变化"。
+
+	对策：**在链的最前面**（GPUUpload 之前，此时帧还在 CPU 上、属性可写）读一次源
+	帧的标识，再用 `std.ModifyFrame` 把它们写进每一帧的可写属性表；GPU 链与
+	vsxexport 导出时属性表会跟着走到 VO。`_Matrix` 缺失时按 BT.709 补（mpv 默认
+	把未标记的 8bit SDR 当 709，GPU 潜伏链也只支持 4:2:0 8/10bit）。
+
+	注意 VS 的 `_Range` 语义与 mpv 的 `_ColorRange` 相反：VS 里 `_Range` 是枚举，
+	0=RANGE_LIMITED、1=RANGE_FULL；mpv 的 `_ColorRange` 是 0=full、1=limited。
+	两个键都要按各自语义写，写反了整幅画面会变灰或过曝。
+	"""
+
+	if input.format is None :
+		return input
+
+	if gpu is None :
+		try :
+			gpu = bool(input.get_frame(0).gpu_resident)
+		except Exception :
+			gpu = False
+
+	try :
+		props = input.get_frame(0).props
+	except Exception :
+		return input
+
+	values = {"_Transfer" : _prop_number(props, "_Transfer"),
+			  "_Primaries" : _prop_number(props, "_Primaries"),
+			  "_Matrix" : _prop_number(props, "_Matrix"),
+			  "_ChromaLocation" : _prop_number(props, "_ChromaLocation")}
+	if values["_Transfer"] is None :
+		values["_Transfer"] = _prop_number(props, "_TransferCharacteristics")
+	if values["_Primaries"] is None :
+		values["_Primaries"] = _prop_number(props, "_ColorPrimaries")
+	if values["_Matrix"] is None :
+		values["_Matrix"] = _prop_number(props, "_ColorSpace")
+	if values["_Matrix"] is None and values["_Primaries"] in (None, 1) :
+		values["_Matrix"] = 1  # bt.709：未标记的 SDR 源，mpv 自己的默认也是它
+
+	limited = _prop_number(props, "_Range")
+	if limited is None :
+		limited = _prop_number(props, "_ColorRange")
+	# True = 限幅；None = 源没声明，什么都不写
+	is_limited = None if limited is None else (int(limited) == 1)
+
+	def _stamp(n, f) :
+		try :
+			for key in ("_Transfer", "_Primaries", "_Matrix", "_ChromaLocation") :
+				if values.get(key) is not None :
+					f.props[key] = int(values[key])
+			if is_limited is not None :
+				f.props["_Range"] = 0 if is_limited else 1   # VS 枚举 0=LIMITED
+				f.props["_ColorRange"] = 1 if is_limited else 0  # mpv 语义 1=LIMITED
+		except Exception :
+			pass
+		return f
+
+	try :
+		return core.std.ModifyFrame(input, input, _stamp)
+	except vs.Error as exc :
+		_warn(f"色彩标识补齐失败（{exc}），按原样输出")
+		return input
+
+
+def color_desc(props) -> str :
 	"""range/matrix/prim/trc/chroma 的可读摘要，对齐原生滤镜的 `open desc` 字段。
 
 	mpv 路径只写 `_ColorSpace`，没有 `_Matrix` 时退到它；还是没有说明源没声明
@@ -1860,9 +1934,12 @@ def FRAMEGEN_VPY(
 	force8bit : bool = False,
 	camera : int = 0,
 	preset : typing.Optional[str] = None,
-	# DLSS 超分：目标写成 2x / 1080p / 1920x1080；multi=1 表示只超分不插帧
+	# DLSS 超分上限：1080（= h:1080）/ h:1080 / w:1920 / h:1080,w:1920 / 2x / dlaa；multi=1 表示只超分不插帧
 	sr : typing.Optional[str] = None,
-	sr_order : int = 0,
+	# 1（默认）= 先补帧再超分；0 = 先超分再补帧（补帧在目标尺寸）
+	sr_order : int = 1,
+	# DLSS 锐化（-1..1），只在 sr 生效时可用：有目标时叠加在超分结果上，无目标时就是 DLAA
+	sr_sharpness : float = 0.0,
 	model : typing.Optional[str] = None,
 	ensemble : bool = False,
 	backend : str = "auto",
@@ -1909,7 +1986,7 @@ def FRAMEGEN_VPY(
 		"multi" : multi, "mode" : mode, "scene" : scene, "duplicate" : duplicate, "cadence" : cadence,
 		"force8bit" : bool(force8bit),
 		"camera" : camera,
-		"preset" : preset, "sr" : sr, "sr_order" : sr_order,
+		"preset" : preset, "sr" : sr, "sr_order" : sr_order, "sr_sharpness" : sr_sharpness,
 		"model" : model, "ensemble" : bool(ensemble),
 		"backend" : backend,
 		"pre_h" : pre_h, "gpu" : gpu, "log" : bool(log),
@@ -1926,8 +2003,12 @@ def FRAMEGEN_VPY(
 			raise vs.Error(f"FRAMEGEN_VPY: sr 只有 DLSS（vdlssg）支持，{engine} 没有超分")
 	else :
 		values["sr"] = ""
+	if values.get("sr_sharpness") :
+		if not values.get("sr") :
+			raise vs.Error("FRAMEGEN_VPY: sr_sharpness 需要同时给 sr（sharpness 只在超分/DLAA 里生效）")
+		values["sr_sharpness"] = float(values["sr_sharpness"])
 	if engine == "vdlssg" and values["multi"] == 1 and not values["sr"] :
-		raise vs.Error("FRAMEGEN_VPY: multi=1 是“只超分不插帧”，需要同时给 sr（如 sr=2x、sr=1080p）")
+		raise vs.Error("FRAMEGEN_VPY: multi=1 是“只超分不插帧”，需要同时给 sr（如 sr=1080、sr=dlaa）")
 	_bind_values(values)
 	# 链级驻留：核心不支持时这里会把 resident 折回 0 并提示一次
 	chain = VPY_GPU_CHAIN(values["resident"])
@@ -1953,11 +2034,15 @@ def FRAMEGEN_VPY(
 	if values["pre_h"] and clip.height > values["pre_h"] :
 		_width = int(round(clip.width * values["pre_h"] / clip.height / 2.0)) * 2
 		clip = core.resize.Bicubic(clip, width=_width, height=values["pre_h"])
-	# 超分目标按预缩后的尺寸折算：2x 指最终交付尺寸相对实际送进插帧的源
+	# 超分目标按预缩后的尺寸折算：2x 指最终交付尺寸相对实际送进插帧的源。
+	# 折算不出尺寸（目标不大于源，或写了 dlaa）时 sr_dlaa=True：插件在源尺寸上跑 SR，
+	# 只有锐化生效。sr_target 始终送折算后的绝对尺寸，插件不做二次推测。
 	sr_target = ""
+	sr_dlaa = False
 	if values.get("sr") :
 		sr_target = FRAMEGEN_SR_SIZE(values["sr"], clip.width, clip.height, "FRAMEGEN_VPY")
-		values["sr"] = sr_target
+		sr_dlaa = not sr_target
+		values["sr"] = sr_target or "dlaa"
 	if stages :
 		stages.mark("resize")
 
@@ -1975,7 +2060,7 @@ def FRAMEGEN_VPY(
 	## SR 例外：DLSS 超分只收 RGBS（sr_session.cpp），开了 sr 就必须先把 YUV 转过去，
 	## 输出在下面统一转回 10bit YUV。
 	yuv_in = clip.format.color_family != vs.RGB
-	if sr_target :
+	if sr_dlaa or sr_target :
 		yuv_in = False
 		if clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 32 :
 			src = clip
@@ -2007,11 +2092,16 @@ def FRAMEGEN_VPY(
 	if chain.resident :
 		for key in ("scene_threshold", "duplicate_threshold", "cadence_threshold") :
 			args.pop(key, None)
-	if sr_target :
-		args["sr"] = sr_target
+	if values.get("sr") :
+		if sr_target :
+			args["sr"] = sr_target
+		elif sr_dlaa :
+			args["sr"] = "dlaa"
 		# multi=1 没有插帧，插件不接受 sr_order（readSuperResolution 会报错）
 		if values["multi"] > 1 :
 			args["sr_order"] = int(values["sr_order"])
+		if values.get("sr_sharpness") :
+			args["sr_sharpness"] = float(values["sr_sharpness"])
 
 	# 只传插件签名里真有的参数：老构建没有 duplicate_threshold / force8bit，新构建才有
 	plugin_info = VPY_PLUGIN_INFO(core, engine, path=plugin_path) if engine != "vaji" else None
@@ -2021,7 +2111,7 @@ def FRAMEGEN_VPY(
 		asked = [key for key in args if key not in declared and
 				 ((key == "duplicate_threshold" and values["duplicate"] != 0.005) or
 				  (key == "force8bit" and values["force8bit"]) or
-				  key in ("sr", "sr_order"))]
+				  key in ("sr", "sr_order", "sr_sharpness"))]
 		if asked :
 			_warn_unsupported(engine, plugin_info, asked)
 		args = {key : value for key, value in args.items() if key in declared}
@@ -2172,7 +2262,9 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 	if values.get("sr") :
 		summary += " · 超分 %s" % values["sr"]
 		if values["multi"] > 1 and values.get("sr_order") :
-			summary += "（先插帧后超分）"
+			summary += ("（先超分后插帧）" if not values["sr_order"] else "（先插帧后超分）")
+		if values.get("sr_sharpness") :
+			summary += " · 锐化 %g" % values["sr_sharpness"]
 
 	params = {"multi" : values["multi"], "scene" : values["scene"]}
 	if "mode" in keys :
@@ -2182,6 +2274,8 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 	if "sr" in keys and values.get("sr") :
 		params["sr"] = values["sr"]
 		params["sr_order"] = values["sr_order"]
+		if values.get("sr_sharpness") :
+			params["sr_sharpness"] = values["sr_sharpness"]
 	if "camera" in keys :
 		params["camera"] = values["camera"]
 	if "force8bit" in keys :

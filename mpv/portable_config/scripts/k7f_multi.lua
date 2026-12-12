@@ -117,13 +117,16 @@ local EXTRAS = {
 local EXTRA_ORDER = { 'cut', 'dup', 'mode' }
 local EXTRA_LABELS = { cut = '切镜阈值', dup = '去重阈值', mode = 'VFG 档位' }
 local extras = {}
--- DLSS 超分：sr 是目标写法（2x / 1.5x / 1080p / 1920x1080），nil = 关闭；
--- sr_only = 只超分不插帧（注入 multi=1）；sro = 0 先超分再插帧 / 1 先插帧再超分。
--- 只注入 MEMC_DLSSG_NV.vpy；其它补帧脚本不认识这两个键。
+-- DLSS 超分：sr 是上限写法（1080=h:1080 限高 / w:1920 / h:1080,w:1920 两轴取先到的 /
+-- 2x / dlaa 只锐化），nil = 关闭；由 vpy 侧 FRAMEGEN_SR_SIZE 按源比例折算，不拉伸。
+-- sr_only = 只超分不插帧（注入 multi=1）；sro = 0 先超分再插帧 / 1 先插帧再超分（默认 1）。
+-- sr_sharp = DLSS 锐化 -1..1（nil = 不注入，插件默认 0），只和 sr 一起有效。
+-- 只注入 MEMC_DLSSG_NV.vpy；其它补帧脚本不认识这些键。
 local sr = nil
 local sr_only = false
 local sro = nil
--- 自己写进去的 sr/sr_order：关闭超分时只删除自己注入的键，不碰用户手写的值
+local sr_sharp = nil
+-- 自己写进去的 sr/sr_order/sr_sharpness：关闭超分时只删除自己注入的键，不碰用户手写的值
 local injected_sr = false
 -- 哪些键是本脚本写进 vf 链的：只在"自己写过"时才在 clear 后删掉，
 -- 用户手写 native 规格带来的 cut/dup/mode 不会被观察者误删。
@@ -178,6 +181,10 @@ local function load_state()
 			sr = data.sr
 		end
 		sr_only = data.sr_only == true
+		local sharp = tonumber(data.sr_sharpness)
+		if sharp and sharp ~= 0 then
+			sr_sharp = math.max(-1, math.min(1, sharp))
+		end
 		local order = tonumber(data.sro)
 		if order == 0 or order == 1 then
 			sro = order
@@ -199,7 +206,7 @@ local function save_state()
 			has_extra = true
 		end
 	end
-	if not multi and log == nil and not has_extra and not sr then
+	if not multi and log == nil and not has_extra and not sr and sr_sharp == nil then
 		local fh = io.open(path, 'r')
 		if not fh then
 			return
@@ -228,6 +235,9 @@ local function save_state()
 		if sro ~= nil then
 			payload.sro = sro
 		end
+	end
+	if sr_sharp ~= nil then
+		payload.sr_sharpness = sr_sharp
 	end
 	local ok, err = B.write_json(path, payload)
 	if not ok then
@@ -274,7 +284,7 @@ local function script_name(file)
 end
 
 -- 在 user-data 里写入/去掉 multi（以及 DLSS-G 的 sr/sr_order），其它键保留；
--- 固定顺序 multi → sr → sr_order → 其余按字母，结果稳定，重复套用不会反复重建滤镜。
+-- 固定顺序 multi → sr → sr_order → sr_sharpness → 其余按字母，结果稳定，重复套用不会反复重建滤镜。
 -- manage_sr 只有 DLSS-G 脚本才为真：别的 vpy 即使写了 sr 也不归这里管。
 local function with_multi(text, value, sr_value, sr_order_value, manage_sr)
 	local opts = B.parse_user_data(text)
@@ -283,11 +293,13 @@ local function with_multi(text, value, sr_value, sr_order_value, manage_sr)
 		if sr_value ~= nil then
 			opts.sr = sr_value
 			opts.sr_order = sr_order_value and tostring(sr_order_value) or nil
+			opts.sr_sharpness = sr_sharp and tostring(sr_sharp) or nil
 			injected_sr = true
 		elseif injected_sr then
 			-- 只清理自己注入的键：用户手写在 vf 命令里的 sr 不碰
 			opts.sr = nil
 			opts.sr_order = nil
+			opts.sr_sharpness = nil
 		end
 	end
 
@@ -301,9 +313,12 @@ local function with_multi(text, value, sr_value, sr_order_value, manage_sr)
 	if opts.sr_order then
 		order[#order + 1] = 'sr_order'
 	end
+	if opts.sr_sharpness then
+		order[#order + 1] = 'sr_sharpness'
+	end
 	local rest = {}
 	for key in pairs(opts) do
-		if key ~= 'multi' and key ~= 'sr' and key ~= 'sr_order' then
+		if key ~= 'multi' and key ~= 'sr' and key ~= 'sr_order' and key ~= 'sr_sharpness' then
 			rest[#rest + 1] = key
 		end
 	end
@@ -328,12 +343,12 @@ local function rewrite(chain)
 				local sr_value, sr_order_value
 				if is_dlssg and sr then
 					sr_value = sr
-					-- 仅超分 = 插件侧的 multi=1（用 DLSS 超分代替插帧）
 					if sr_only then
+						-- 仅超分 = 插件侧的 multi=1（用 DLSS 超分代替插帧）
 						value = 1
-					elseif sro == 1 and (value == nil or value > 1) then
-						-- 没显式给倍数时脚本字面量兜底（默认 3），顺序照样传下去
-						sr_order_value = 1
+					elseif value and value > 1 then
+						-- 顺序显式下发：插件缺省是 1（先补帧再超分），0 必须写出来
+						sr_order_value = sro or 1
 					end
 				end
 				local old = params['user-data'] or ''
@@ -450,8 +465,11 @@ local function describe()
 		text = text .. '，超分：' .. sr
 		if sr_only then
 			text = text .. '（仅超分）'
-		elseif sro == 1 then
-			text = text .. '（先插帧后超分）'
+		elseif sro == 0 then
+			text = text .. '（先超分后插帧）'
+		end
+		if sr_sharp then
+			text = text .. ('，锐化 %g'):format(sr_sharp)
 		end
 	end
 	local parts = {}
@@ -580,7 +598,7 @@ mp.register_script_message('sr', function(text)
 		sr = nil
 		sr_only = false
 	else
-		if not body:match('^%d') then
+		if not body:match('^%d') and not body:lower():match('^dlaa$') then
 			mp.osd_message('超分：无效目标 ' .. body, 2)
 			return
 		end
@@ -607,7 +625,30 @@ mp.register_script_message('sr', function(text)
 	mp.osd_message(text, 3)
 end)
 
--- 超分顺序：0 = 先超分再插帧（零拷贝），1 = 先插帧再超分；clear = 默认 0
+-- 超分锐化：`srsharp 0.4` / `srsharp -0.3` / `srsharp clear`（-1..1，0 = 运行时默认）。
+-- 走插件的 sr_sharpness；没有 sr 时先记下，等开超分/DLAA 再生效。
+mp.register_script_message('srsharp', function(text)
+	local body = tostring(text or ''):gsub('^%s+', ''):gsub('%s+$', '')
+	if body == '' or body == 'clear' or body == 'off' then
+		sr_sharp = nil
+	else
+		local value = tonumber(body)
+		if not value or value < -1 or value > 1 then
+			mp.osd_message('超分锐化：无效参数 ' .. body, 2)
+			return
+		end
+		sr_sharp = (value == 0) and nil or value
+	end
+	save_state()
+	apply_now()
+	local text = describe()
+	if sr_sharp ~= nil and not sr then
+		text = text .. '；开超分后才生效'
+	end
+	mp.osd_message(text, 3)
+end)
+
+-- 超分顺序：0 = 先超分再插帧（零拷贝），1 = 先插帧再超分；clear = 默认 1
 mp.register_script_message('sro', function(text)
 	if text == 'clear' or text == '' then
 		sro = nil
@@ -670,7 +711,7 @@ end)
 -- 预设套用时补上同一个值：menu.conf / 键位都是 `vf set vapoursynth=…`，
 -- 命令本身不带倍数，由这里统一注入
 mp.observe_property('vf', 'native', function(_, chain)
-	if applying or not (multi or log ~= nil or sr or extras.cut or extras.dup or extras.mode)
+	if applying or not (multi or log ~= nil or sr or sr_sharp ~= nil or extras.cut or extras.dup or extras.mode)
 		or type(chain) ~= 'table' then
 		return
 	end

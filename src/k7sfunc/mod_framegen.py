@@ -43,51 +43,120 @@ _SR_HEIGHTS = {
 	"2160p" : 2160, "4k" : 2160, "8k" : 4320,
 }
 
+## sr 写成"上限"时的轴标记：h = 只限高、w = 只限宽、两个都给则先到的那个轴停住。
+_SR_CAP_MARKS = (
+	("w", ("w:", "width:", "width=")),
+	("h", ("h:", "h=", "height:", "height=")),
+)
+
+def _sr_cap_axes(text : str) -> set :
+	"""`sr` 文本里出现的轴标记（h/w）；同一轴重复出现按一次算。"""
+
+	axes = set()
+	for axis, marks in _SR_CAP_MARKS :
+		if any(mark in text for mark in marks) :
+			axes.add(axis)
+	return axes
+
+def _even(value : float) -> int :
+	# 取偶数：奇数列在 RGBS→YUV 4:2:0 的转换里会被裁掉
+	value = int(round(value))
+	return value if value % 2 == 0 else value + 1
+
 def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "sr") -> str :
 	"""把 `sr` 的写法折算成插件需要的绝对 "WxH"；空串表示不超分。
 
-	支持的写法：相对倍率 `2x` / `2`，高度档 `1080p` / `4k`，绝对尺寸
-	`1920x1080` / `1920 1080`。插件只做 upscale，目标必须严格大于源。
+	支持的写法：
+	  * `1080` / `1080p` / `4k` —— 目标高度，宽度按源宽高比折算（短边语义，不拉伸）
+	  * `2x` / `2`（≤16 的整数或小数）—— 相对倍率
+	  * `h:1080` / `w:1920` / `h:1080,w:1920` —— 上限：只限一个轴时另一轴跟随源比例，
+	    两轴都给时先到达的那个轴停住，**不做拉伸**
+	  * `1920x1080` / `1920 1080` —— 绝对尺寸（旧写法，按给定尺寸送）
+
+	插件只做 upscale。目标不大于源时返回空串（"自动"）：超分没有可放大的东西，
+	插件侧也会同样丢掉这个 pass，而不是让整条链失败。
 	"""
 
 	text = str(spec or "").strip().lower()
 	if not text :
 		return ""
-
-	def even(value : float) -> int :
-		# 取偶数：奇数列在 RGBS→YUV 4:2:0 的转换里会被裁掉
-		value = int(round(value))
-		return value if value % 2 == 0 else value + 1
+	if text == "dlaa" :
+		# DLAA 由调用方用 sr 的空目标表达（sharpness 仍生效），这里不折算尺寸
+		return ""
 
 	target_w = target_h = 0
 	if text in _SR_HEIGHTS :
 		target_h = _SR_HEIGHTS[text]
-		target_w = even(width * target_h / height)
 	elif re.fullmatch(r"\d+(?:\.\d+)?x", text) or re.fullmatch(r"\d+\.\d+", text) :
 		factor = float(text.rstrip("x"))
 		if factor <= 1.0 :
 			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {spec!r}")
-		target_w, target_h = even(width * factor), even(height * factor)
+		target_w, target_h = _even(width * factor), _even(height * factor)
 	elif text.isdigit() and int(text) <= 16 :
 		factor = int(text)
 		if factor <= 1 :
 			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {spec!r}")
-		target_w, target_h = even(width * factor), even(height * factor)
+		target_w, target_h = _even(width * factor), _even(height * factor)
 	elif text.isdigit() :
+		# 裸数字 = 目标高度（用户：「直接（1080）就是 h=1080」）
 		target_h = int(text)
 		if not 200 <= target_h <= 4320 :
 			raise vs.Error(f"模块 {func_name} 的 sr 高度 {target_h} 不在 200..4320 之间")
-		target_w = even(width * target_h / height)
+		target_w = _even(width * target_h / height)
 	else :
+		axes = _sr_cap_axes(text)
 		numbers = re.findall(r"\d+", text)
-		if len(numbers) < 2 :
-			raise vs.Error(f"模块 {func_name} 的 sr 需要 1.5x、1920x1080 或 1080p 这样的目标尺寸，收到 {spec!r}")
-		target_w, target_h = int(numbers[0]), int(numbers[1])
+		if axes and len(numbers) >= 2 :
+			# 两轴都给上限：先到达的那个轴停住（取更小的缩放比），另一轴跟随源比例，不拉伸。
+			# 轴标记本身不决定顺序，缺哪个都能用：没标的轴按"数字减去已命中的那个"归属。
+			h_value = w_value = None
+			if "h" in axes and "w" in axes :
+				# h:1080,w:1920 或 w:1920,h:1080 两种顺序都按标记定位数字
+				h_match = re.search(r"h(?:eight)?[:=][^0-9]*(\d+)", text)
+				w_match = re.search(r"w(?:idth)?[:=][^0-9]*(\d+)", text)
+				h_value = int(h_match.group(1)) if h_match else None
+				w_value = int(w_match.group(1)) if w_match else None
+			elif "h" in axes :
+				h_value = int(numbers[0])
+				w_value = int(numbers[1])
+			else :
+				w_value = int(numbers[0])
+				h_value = int(numbers[1])
+			if not h_value or not w_value :
+				raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 读不出两个数字")
+			scale = min(w_value / width, h_value / height)
+			target_w, target_h = _even(width * scale), _even(height * scale)
+		elif axes and len(numbers) == 1 :
+			# 上限写法：一个标记 + 一个数字；另一轴由源比例补齐
+			value = int(numbers[0])
+			if "h" in axes and "w" not in axes :
+				target_h = value
+				target_w = _even(width * target_h / height)
+			elif "w" in axes and "h" not in axes :
+				target_w = value
+				target_h = _even(height * target_w / width)
+			else :
+				raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 只给了一个数字，"
+							   f"不能同时标记宽和高；要两轴上限定写 h:1080,w:1920")
+			if not 200 <= max(target_w, target_h) <= 65535 :
+				raise vs.Error(f"模块 {func_name} 的 sr 上限 {target_w}x{target_h} 超出范围")
+		elif len(numbers) >= 2 :
+			target_w, target_h = int(numbers[0]), int(numbers[1])
+			# 同时标两个轴时按上限算：先到的轴停住，另一轴跟随源比例（不拉伸）
+			if {"h", "w"} <= axes :
+				scale = min(target_w / width, target_h / height)
+				target_w, target_h = _even(width * scale), _even(height * scale)
+		elif len(numbers) == 1 and axes :
+			raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 缺少轴标记")
+		else :
+			raise vs.Error(f"模块 {func_name} 的 sr 需要 1080、h:1080、w:1920、1920x1080 这样的目标尺寸，收到 {spec!r}")
 
 	if target_w > 65535 or target_h > 65535 :
 		raise vs.Error(f"模块 {func_name} 的 sr 目标 {target_w}x{target_h} 超出插件上限 65535")
-	if target_w < width or target_h < height or (target_w == width and target_h == height) :
-		raise vs.Error(f"模块 {func_name} 的 sr 目标 {target_w}x{target_h} 必须大于源 {width}x{height}（超分只放大）")
+	# 自动：目标不大于源时超分无事可做。返回空串让调用方跳过这一步（插件侧同样会丢弃），
+	# 而不是让一个过期的菜单值把整条链打断。
+	if target_w <= width or target_h <= height :
+		return ""
 	return f"{target_w}x{target_h}"
 
 def FRAMEGEN_HUB(
@@ -103,7 +172,8 @@ def FRAMEGEN_HUB(
 	func_name : str,
 	mode : int = 1,
 	sr : typing.Optional[str] = None,
-	sr_order : int = 0,
+	sr_order : int = 1,
+	sr_sharpness : float = 0.0,
 ) -> vs.VideoNode :
 
 	_validate_input_clip(func_name, input)
@@ -115,6 +185,9 @@ def FRAMEGEN_HUB(
 		if engine_ns != "vdlssg" :
 			raise vs.Error(f"模块 {func_name} 的 sr 只有 DLSS（vdlssg）支持")
 		_validate_literal(func_name, "sr_order", sr_order, [0, 1])
+		_validate_numeric(func_name, "sr_sharpness", sr_sharpness, min_val=-1.0, max_val=1.0)
+	elif sr_sharpness :
+		raise vs.Error(f"模块 {func_name} 的 sr_sharpness 需要同时给 sr（sharpness 只在超分/DLAA 里生效）")
 	# multi=1 = 只超分不插帧；插件要求必须同时给 sr
 	if multi == 1 and not sr :
 		raise vs.Error(f"模块 {func_name} 的 multi=1 表示只超分不插帧，需要同时给 sr")
@@ -139,8 +212,8 @@ def FRAMEGEN_HUB(
 	## 插件两种布局都吃：RGBS（float32 三平面）或平面 YUV 8..16bit。YUV 源直接进，
 	## 省掉进出两趟全分辨率转换（1080p 约 12 ms/源帧）；只有 RGB 源才提到 RGBS。
 	## SR 例外：DLSS 超分只收 RGBS（sr_session.cpp 的 "only RGBS sources are supported"），
-	## 所以开了 sr 一律先转 RGBS，输出再统一转回源格式。
-	if sr_target :
+	## 所以开了 sr（含 DLAA）一律先转 RGBS，输出再统一转回源格式。
+	if sr_target or sr :
 		yuv_in = False
 		if input.format.sample_type == vs.FLOAT and input.format.bits_per_sample == 32 :
 			cut0 = input
@@ -156,11 +229,16 @@ def FRAMEGEN_HUB(
 	args = {"multi" : multi, "scene_threshold" : scene_threshold, "log" : 1 if log else 0}
 	if engine_ns == "vvfg" :
 		args["mode"] = mode
-	if sr_target :
-		args["sr"] = sr_target
+	if sr :
+		# dlssg 的 sr 有两种：给了尺寸就是超分目标；dlaa / 空目标由插件按 DLAA 处理
+		# （在源尺寸上跑 SR，只有锐化生效）。k7 侧折算后的绝对尺寸优先，折算不出（D L A A）
+		# 时把原写法送下去。
+		args["sr"] = sr_target or ("dlaa" if str(sr).strip().lower() == "dlaa" else sr)
 		# multi=1 没有插帧，插件不接受 sr_order（readSuperResolution 会报错）
 		if multi > 1 :
 			args["sr_order"] = sr_order
+		if sr_sharpness :
+			args["sr_sharpness"] = float(sr_sharpness)
 	if camera :
 		args["camera"] = camera
 	if gpu is not None :
@@ -192,13 +270,17 @@ def DLSSG_NV(
 	gpu : typing.Optional[int] = None,
 	proxy_dir : typing.Optional[str] = None,
 	sr : typing.Optional[str] = None,
-	sr_order : typing.Literal[0, 1] = 0,
+	sr_order : typing.Literal[0, 1] = 1,
+	sr_sharpness : float = 0.0,
 	log : bool = False,
 ) -> vs.VideoNode :
-	"""DLSS-G 补帧，可选叠加 DLSS 超分。
+	"""DLSS-G 补帧，可选叠加 DLSS 超分 / DLAA 锐化。
 
-	`sr` 是超分目标：`2x` / `1080p` / `1920x1080`；`sr_order` 0 = 先超分再插帧，
-	1 = 先插帧再超分。`multi=1` 表示只超分、不插帧（必须同时给 `sr`，此时
+	`sr` 是超分目标，写成上限：`1080`（= `h:1080`，目标高度，宽度跟随源比例）、
+	`h:1080`、`w:1920`、`h:1080,w:1920`（先到的轴停住，不拉伸）、`1920x1080` 或 `2x`。
+	目标不大于源时自动跳过超分。`sr="dlaa"` 或 `sr=""`（配合 `multi=1`）是 DLAA：
+	在源尺寸上跑 SR，只有 `sr_sharpness` 生效。`sr_order` 1（默认）= 先补帧再超分：补帧在源尺寸做、
+	交付帧（含生成帧）逐张放大；0 = 先超分再补帧（补帧在目标尺寸，零拷贝）。`multi=1` 表示只超分、不插帧（必须同时给 `sr`，此时
 	`sr_order` 无效）。
 	"""
 
@@ -216,6 +298,7 @@ def DLSSG_NV(
 		proxy_dir=proxy_dir,
 		sr=sr,
 		sr_order=sr_order,
+		sr_sharpness=sr_sharpness,
 		log=log,
 		func_name=func_name,
 	)

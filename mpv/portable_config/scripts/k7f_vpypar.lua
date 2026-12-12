@@ -1108,6 +1108,15 @@ local SR_CHOICES = {
     { '仅超分 2×', '2x only' },
 }
 local SRO_CHOICES = { { '先超分再插帧', '0' }, { '先插帧再超分', '1' } }
+-- 锐化 -1..1；0 = 运行时默认（等于不注入）
+local SRSHARP_CHOICES = {
+    { '关闭（默认）', 'clear' },
+    { '-0.5（更软）', '-0.5' },
+    { '-0.25', '-0.25' },
+    { '0.25', '0.25' },
+    { '0.5', '0.5' },
+    { '0.75（更强）', '0.75' },
+}
 
 -- 读 k7f_multi 落盘的状态（只读，用于显示当前值；改值走 script-message）
 local function multi_state()
@@ -1179,7 +1188,14 @@ local function menu_entries()
             kind = 'action', message = 'sro',
             p = { name = '超分顺序', choices = SRO_CHOICES },
             text = ('超分顺序：%s'):format(
-                tonumber(st.sro) == 1 and '先插帧后超分' or '先超分后插帧'),
+                tonumber(st.sro) == 0 and '先超分后插帧' or '先插帧后超分（默认）'),
+        }
+        local sharp = tonumber(st.sr_sharpness)
+        items[#items + 1] = {
+            kind = 'action', message = 'srsharp',
+            p = { name = '超分锐化', choices = SRSHARP_CHOICES },
+            text = ('超分锐化：%s'):format(
+                sharp and ('%g'):format(sharp) or '关闭（默认）'),
         }
     end
 
@@ -1193,6 +1209,10 @@ local function value_of(item)
         return gst()[item.p.key]
     elseif item.kind == 'action' then
         local st = multi_state()
+        if item.message == 'srsharp' then
+            local sharp = tonumber(st.sr_sharpness)
+            return sharp and ('%g'):format(sharp) or 'clear'
+        end
         if item.message == 'sr' then
             local sr = tostring(st.sr or '')
             if sr == '' then return 'clear' end
