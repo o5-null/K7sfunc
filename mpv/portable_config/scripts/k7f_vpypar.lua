@@ -1098,7 +1098,7 @@ local reopen_suppressed = false
 -- kind='local' 用该层引擎自己的桶。
 local ON_OFF = { { '关', '0' }, { '开', '1' } }
 
--- DLSS 超分：直接菜单（menu.conf）只放关闭与简单倍率，这里补上「仅超分」与顺序。
+-- DLSS 超分：直接菜单（menu.conf）只放关闭与简单倍率，这里补上限档、DLAA、顺序与锐化。
 -- 值直接发给 k7f_multi（它是超分状态的唯一所有者），面板不存这些键。
 local SR_CHOICES = {
     { '关闭', 'clear' },
@@ -1172,7 +1172,7 @@ local function menu_entries()
         end
     end
 
-    -- DLSS 超分：直接菜单只给关闭/倍率，这里补「仅超分」与 sr_order。
+    -- DLSS 超分：直接菜单只给关闭/倍率，这里补上限档、DLAA、sr_order 与锐化。
     -- 值不存进面板状态，直接转给 k7f_multi（它落盘并注入当前链）。
     local fg = present.framegen
     if fg and fg.def.engine == 'vdlssg' then

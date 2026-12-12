@@ -33,10 +33,12 @@ vf_playkit 只在滤镜创建时读取它们，所以这些改动和倍数一样
   script-message-to k7f_multi cut 0.2        （clear = 跟随滤镜默认 0.12）
   script-message-to k7f_multi dup 0.01       （clear = 跟随滤镜默认 0.005）
   script-message-to k7f_multi mode 2         （0 low / 1 medium / 2 high，clear = 默认 1）
-  script-message-to k7f_multi sr 2x          （超分目标：2x / 1.5x / 1080p / 1920x1080）
-  script-message-to k7f_multi sr 2x only     （仅超分，不插帧；等价 multi=1）
+  script-message-to k7f_multi sr 1080        （超分上限：1080=h:1080 / w:1920 / h:1080,w:1920 / 2x / dlaa）
+  script-message-to k7f_multi sr 1080 only   （仅超分，不插帧；等价 multi=1）
+  script-message-to k7f_multi sr dlaa        （不放大，只在源尺寸上超分+锐化）
   script-message-to k7f_multi sr clear       （关闭超分）
-  script-message-to k7f_multi sro 1          （0 先超分再插帧 / 1 先插帧再超分 / clear 默认 0）
+  script-message-to k7f_multi sro 0          （0 先超分再插帧 / 1 先插帧再超分 / clear 默认 1）
+  script-message-to k7f_multi srsharp 0.4    （DLSS 锐化 -1..1 / clear 默认 0）
   script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
 
 超分只对 DLSS-G（MEMC_DLSSG_NV.vpy）生效；打开超分时如果链上没有 DLSS-G 预设，
