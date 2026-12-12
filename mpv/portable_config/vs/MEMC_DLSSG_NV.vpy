@@ -14,7 +14,7 @@ core = vs.core          # mpv 的 VS 上下文不注入 core
 ############
 
 Multi = 3
-Resident = 0     # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
+Resident = 0
 Scene = 0.12
 Dup = 0.005
 Sr = ""
