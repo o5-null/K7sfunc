@@ -16,31 +16,17 @@ core = vs.core          # mpv 的 VS 上下文不注入 core
 # 用户选项 #
 ############
 
-Multi = 2
-Resident = 0
-Mode = 1
-Scene = 0.12
-Dup = 0.005
-Gpu = None
-Pre_H = 0
-Log = False
-Stats = False
-Debug = False
-DebugColors = None
-## 整数 2..8：输出倍数。插件用单个 CUDA context 连续出帧（模型只加载一份），
-##   vfg 模型本身能连续内插，不需要"只填中点"；越界会被钳回 2..8
-## 整数 0..2：模型档位，0 低 / 1 中（默认）/ 2 高。medium 已接近 high 的画质，
-##   却快一倍多；high 留给静态画面/画质优先的场景。越界会被钳回 0..2
-## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
-##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
-## 浮点，节奏阈值（一拍二/三，32px 块内亮度最大差）；驻留时传给 GPU_CADENCE，非驻留时传给插件内建检测；0 关闭
-## 整数，DXGI 显卡序号，0 为排序一号；None 用 0（本引擎不经过 sm86 代理，没有"跟随代理"这回事）
-## 整数，>0 时先把源预缩到这个高度再补帧
-## <True|False> 每帧向 stderr 打一行 evaluate 耗时
-## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT 累计/RUN1/2/3（背景色可配，调试专用，1080p GPU 约 +4 ms/帧）
-## <dict|None> 调试叠加背景色：键 default/cut/run1/run2/run3，值 (R,G,B) 0..255；None 用内置颜色
-
+Multi = 2            # 整数 2..8：输出倍数，单个 CUDA context 连续出帧（模型只加载一份）；vfg 能连续内插，越界钳回 2..8
+Resident = 0         # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
+Mode = 1             # 整数 0..2：模型档位，0 低 / 1 中（默认）/ 2 高；medium 已接近 high 画质却快一倍多，越界钳回 0..2
+Scene = 0.12         # 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭；快节奏可调 0.15~0.2
+Dup = 0.005          # 浮点，节奏阈值（一拍二/三，32px 块内亮度最大差）；驻留时传给 GPU_CADENCE，非驻留时给插件内建检测；0 关闭
+Gpu = None           # 整数，DXGI 显卡序号，0 为排序一号；None 用 0（本引擎不经过 sm86 代理，没有「跟随代理」）
+Pre_H = 0            # >0 时先把源预缩到这个高度再补帧
+Log = False          # 每帧向 stderr 打一行 evaluate 耗时
+Stats = False        # 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
+Debug = False        # 在帧右上角叠加 SRC/GEN/HOLD/DUP + CUT 累计/RUN1/2/3（调试专用，1080p GPU 约 +4 ms/帧）
+DebugColors = None   # 调试叠加背景色：键 default/cut/run1/run2/run3，值 (R,G,B) 0..255；None 用内置颜色
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
 #   vf set @VVFG:vapoursynth="~~/vs/MEMC_VFG_NV.vpy":user-data="scene=0.12;duplicate=0.005;gpu=0"
