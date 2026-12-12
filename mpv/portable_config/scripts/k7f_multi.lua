@@ -12,8 +12,8 @@ k7f_multi.lua —— 通用插帧倍数：一处设置，对所有补帧滤镜�
    - `playkit` 原生滤镜改写 `multi` 参数；
 3. 之后任何预设套用（vf 变化）都会被观察者补上同一个值，所以“先选倍数再换预设”
    和“先换预设再选倍数”结果一致；
-4. 各引擎有自己的上限（XeSS-FG 3× 及以上会触发引擎致命错误 0xe0d55001，FSR4 只
-   内插一对的中点），超上限时按上限钳制并在 OSD 里说明。
+4. 各引擎有自己的上限（XeSS-FG 4×、DLSS-G 6×、VFG 8×、FSR4 只内插一对的中点、ANR 6×），
+   超上限时按上限钳制并在 OSD 里说明。
 
 注意：改倍数 = 整条滤镜重建（引擎重新初始化），不是逐帧实时生效。
 
@@ -87,8 +87,9 @@ local MIN_MULTI, MAX_MULTI = 2, 8
 local CAPS = {
 	['MEMC_DLSSG_NV.vpy'] = 6,
 	['MEMC_VFG_NV.vpy'] = 8,
-	-- 引擎 sm86 的多帧生成（≥3×）有索引配对 bug，会直接结束进程
-	['MEMC_XESSFG_NV.vpy'] = 2,
+	-- XeSS-FG 上限 4（engineMaxMulti(Xess)=4，MaxGeneratedFrames=3）；旧的 sm86 3×/4×
+	-- 自救 0xe0d55001 已在 vs-framegen 新桥修复
+	['MEMC_XESSFG_NV.vpy'] = 4,
 	-- FSR4 引擎只内插一对相邻帧的中点
 	['MEMC_FSR4.vpy'] = 2,
 	-- aji 的 rife_factor 只吃整数倍（vpy 侧 FRAMEGEN_VPY 会按 multi 取整倍数）
@@ -253,7 +254,8 @@ local function vpy_cap(script, ud_text)
 	local name = tostring(script or ''):gsub('\\', '/'):match('([^/]+)$') or ''
 	if name == 'MIX_AJI.vpy' then
 		local fg = B.parse_user_data(ud_text or '').framegen
-		if fg == 'vxessfg' or fg == 'vfsr4' then return 2 end
+		if fg == 'vxessfg' then return 4 end
+		if fg == 'vfsr4' then return 2 end
 		return CAPS['MEMC_RIFE_AJI.vpy']
 	end
 	return CAPS[name] or MAX_MULTI

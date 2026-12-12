@@ -2,7 +2,7 @@
 ### 依赖：vs-plugins\vxessfg.dll + 同级 xessfg\（引擎包；发行包里也可以放在 vs-plugins\bin\xessfg\）
 ### 用法：vf set vapoursynth="~~/vs/MEMC_XESSFG_NV.vpy"
 ### 特点：直接在相邻两帧之间插 Multi-1 张，输出帧率 = 源帧率 × Multi
-### 注意：固定 2×；3× 及以上会触发引擎致命错误（0xe0d55001，进程直接退出），别在播放中试
+### 注意：2×/3×/4×（engineMaxMulti(Xess)=4）；旧的 sm86 3×/4× 自杀 0xe0d55001 已在 vs-framegen 新桥修复
 ### 注意：1080p 约 38 ms/对，4K 约 144 ms，4K 不建议用
 ### 注意：NGX 每进程只能初始化一次，和 MEMC_DLSSG_NV 不能同时加载进同一个进程
 
@@ -20,8 +20,8 @@ Gpu = None
 Pre_H = 0
 Log = False
 Stats = False
-## 固定 2（引擎 sm86 的 3× 多帧生成有 bug：MultiFrameIndex 2 重复 → 0xe0d55001 进程自杀）
-##   写更大的值也会被 k7f.FRAMEGEN_VPY 钳回 2
+## 2..4（XeSS-FG 上限 4，engineMaxMulti(Xess)=4；旧 sm86 3×/4× 自杀已在 vs-framegen 新桥修复）
+##   写更大的值也会被 k7f.FRAMEGEN_VPY 按引擎上限钳回 4
 ## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
 ##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
 ## 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧、跳过引擎；0 关闭

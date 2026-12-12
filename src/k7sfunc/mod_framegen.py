@@ -20,12 +20,13 @@ from ._internal import (
 ## 五个引擎共用一套宿主：vdlssg / vxessfg / vvfg / vfsr4 / vanr（vs-framegen）
 ##################################################
 
-## 每个命名空间支持的倍率由引擎决定：vfsr4 固定 2；vxessfg 在 sm86 上也只放行 2
-## （3×/4× 会触发 0xe0d55001 引擎自杀，见 mod_memc 的 XESSFG_NV 说明）
+## 每个命名空间支持的倍率由引擎决定：vfsr4 固定 2；vxessfg 上限 4
+## （engineMaxMulti(Xess)=4，MaxGeneratedFrames=3；旧的 sm86 3×/4× 自杀 0xe0d55001
+## 已在 vs-framegen 新桥修复，见 fg_types.h / fg_create.cpp validateMulti 注释）
 FRAMEGEN_ENGINES = {
 	# vdlssg 的 1 只能和 sr 同用：只超分、不插帧（插件侧 validateMulti）
 	"vdlssg" : {"name" : "DLSS-G", "multi" : [1, 2, 3, 4, 5, 6]},
-	"vxessfg" : {"name" : "XeSS-FG", "multi" : [2]},
+	"vxessfg" : {"name" : "XeSS-FG", "multi" : [2, 3, 4]},
 	"vvfg" : {"name" : "VFG", "multi" : [2, 3, 4, 5, 6, 7, 8]},
 	"vfsr4" : {"name" : "FSR4", "multi" : [2]},
 	# ANR 的上限来自引擎包（nr_fg.ini 的 max_generated=5 → 6×）；
@@ -309,7 +310,7 @@ def DLSSG_NV(
 
 def XESSFG_NV(
 	input : vs.VideoNode,
-	multi : typing.Literal[2] = 2,
+	multi : typing.Literal[2, 3, 4] = 2,
 	scene_threshold : float = 0.12,
 	camera : typing.Literal[0, 1, 2, 3] = 0,
 	fps_in : float = 23.976,

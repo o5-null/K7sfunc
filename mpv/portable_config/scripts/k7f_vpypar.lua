@@ -111,7 +111,7 @@ end
 local LAYER_ORDER = { framegen = 1, upscale = 2, tfix = 3 }
 local LAYER_TITLES = { framegen = '插帧', upscale = '超分', tfix = '时序' }
 
--- 倍数的候选档位：只有一档的引擎（XeSS-FG / FSR4）标注“固定”，
+-- 倍数的候选档位：只有一档的引擎（FSR4）标注“固定”，
 -- 原先前端一律给 2-8，选大了要靠后端钳制，OSD 上会显示成“设置 5× / 实际 2×”
 local function multi_choices(list)
     local out = {}
@@ -143,8 +143,9 @@ local ENGINES = {
     ['memc_xessfg_nv.vpy'] = {
         title = 'XeSS-FG', engine = 'vxessfg', layer = 'framegen',
         script = '~~/vs/MEMC_XESSFG_NV.vpy',
-        -- 引擎 sm86 的多帧生成（≥3×）会直接结束进程，候选里只留 2×
-        multi = { 2 }, default_multi = '2',
+        -- XeSS-FG 上限 4（engineMaxMulti(Xess)=4，MaxGeneratedFrames=3）；
+        -- 旧的 sm86 3×/4× 自杀 0xe0d55001 已在 vs-framegen 新桥修复
+        multi = { 2, 3, 4 }, default_multi = '2',
     },
     ['memc_vfg_nv.vpy'] = {
         title = 'VFG', engine = 'vvfg', layer = 'framegen',
