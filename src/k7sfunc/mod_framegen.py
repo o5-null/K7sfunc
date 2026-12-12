@@ -13,6 +13,7 @@ from ._internal import (
 	_validate_literal,
 	_validate_numeric,
 	_check_plugin,
+	_resize_rgbs,
 )
 
 ##################################################
@@ -219,13 +220,13 @@ def FRAMEGEN_HUB(
 		if input.format.sample_type == vs.FLOAT and input.format.bits_per_sample == 32 :
 			cut0 = input
 		else :
-			cut0 = core.resize.Bilinear(clip=input, format=vs.RGBS)
+			cut0 = _resize_rgbs(input)
 	elif yuv_in :
 		cut0 = input
 	elif input.format.sample_type == vs.FLOAT and input.format.bits_per_sample == 32 :
 		cut0 = input
 	else :
-		cut0 = core.resize.Bilinear(clip=input, format=vs.RGBS)
+		cut0 = _resize_rgbs(input)
 
 	args = {"multi" : multi, "scene_threshold" : scene_threshold, "log" : 1 if log else 0}
 	if engine_ns == "vvfg" :

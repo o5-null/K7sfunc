@@ -297,3 +297,74 @@ def _check_script(
 		if LooseVersion(script_var.__version__) < LooseVersion(min_version) :
 			raise ImportError(f"模块 {func_name} 依赖错误：缺失脚本 {script_name} 的版本号过低，至少 {min_version}")
 	return script_var
+
+##################################################
+## 帧生成 / SR 的色彩矩阵归一（YUV→RGBS 显式给 matrix_in_s）
+##################################################
+
+_FRAMEGEN_MATRIX_NAMES = {
+	0 : "rgb", 1 : "709", 2 : "unspec", 4 : "fcc", 5 : "470bg",
+	6 : "170m", 7 : "240m", 8 : "ycgco", 9 : "2020ncl", 10 : "2020cl",
+}
+
+## 参与颜色换算的帧属性：Bilinear 看到源帧带着它们会当成"已标好"，直接报
+## Resize error 1026（RGB color family cannot have YUV matrix coefficients）。
+## 转换前统一剥掉，只留调用方给的 matrix_in_s / matrix_s 这一个来源。
+_COLOR_KEYS = ("_Matrix", "_ColorSpace", "_Primaries", "_Transfer", "_ChromaLocation",
+			   "_ColorRange", "_Range")
+
+def _strip_color(clip : "vs.VideoNode") -> "vs.VideoNode" :
+	"""复制一份帧，但不带颜色标识：给只认 matrix_*_s 参数的颜色换算用。
+
+	mpv 的 vf_vapoursynth 在 hwdec=auto 下送来 D3D11 硬件帧，props 常带
+	_Matrix/_ColorSpace（常见 2 = unspec，或 1 = bt.709）。Bilinear 会优先信帧属性，
+	此时再给 matrix_*_s 就冲突：1026。ModifyFrame 的副本共享帧数据，不复制画面。
+	"""
+
+	def _strip(n, f) :
+		g = f.copy()
+		for key in _COLOR_KEYS :
+			if key in g.props :
+				del g.props[key]
+		return g
+
+	try :
+		return core.std.ModifyFrame(clip = clip, clips = [clip], selector = _strip)
+	except Exception :
+		return clip
+
+def _framegen_matrix_s(clip : "vs.VideoNode") -> str :
+	"""源声明的矩阵名：`_Matrix` 优先，mpv 路径（只写 `_ColorSpace`）退到它；
+	RGB 源没有矩阵属性就按 `_Primaries` 选（BT.2020 → 2020ncl），否则按 709。
+
+	unspec(2)/rgb(0) 不是可换算的 YUV 矩阵：hwdec=auto 时 vpy 常收到 D3D11 硬件帧且
+	`_Matrix` 写成 2，YUV→RGBS 用 "unspec" 会报 `Resize error 3074: no path between
+	colorspaces`，所以这里统一落回 709（与 mpv 对未标记 SDR 源的默认一致）。
+	"""
+
+	matrix = None
+	primaries = None
+	try :
+		props = clip.get_frame(0).props
+		matrix = props.get("_Matrix")
+		if matrix is None :
+			matrix = props.get("_ColorSpace")
+		primaries = props.get("_Primaries")
+	except Exception :
+		matrix = primaries = None
+	if matrix is not None :
+		name = _FRAMEGEN_MATRIX_NAMES.get(int(matrix), "709")
+		return "709" if name in ("unspec", "rgb") else name
+	if primaries is not None and int(primaries) == 9 :  # BT.2020
+		return "2020ncl"
+	return "709"
+
+def _resize_rgbs(clip : "vs.VideoNode") -> "vs.VideoNode" :
+	"""YUV/低位深 → RGBS 时显式带上源矩阵，避免未标记源在 3074 处失败。
+
+	必须用 matrix_in_s 而不是 matrix_s：matrix_s 写的是"输出"帧，YUV→RGB 的输出
+	是 RGB，VS 随即报 1026；matrix_in_s 才在描述输入。源帧自带的 _Matrix 会抢在
+	参数前面生效，所以先 _strip_color 再转。
+	"""
+	return core.resize.Bilinear(clip = _strip_color(clip), format = vs.RGBS,
+							   matrix_in_s = _framegen_matrix_s(clip))

@@ -26,7 +26,7 @@ import typing
 
 import vapoursynth as vs
 
-from ._internal import core
+from ._internal import core, _framegen_matrix_s, _resize_rgbs, _strip_color
 from . import _vpy_debug
 from .mod_memc import FRAMEGEN_ENGINES
 from .mod_framegen import FRAMEGEN_SR_SIZE
@@ -1783,33 +1783,8 @@ def _plugin_params(core, plugin_info) :
 
 ## H.273 矩阵值 → resize 的 matrix_s 名。RGB 源转回 YUV 时按源声明走：
 ## HDR10 是 BT.2020，硬套 709 会让颜色整体偏掉（色度矩阵不一致，不是简单的亮度偏移）。
-_FRAMEGEN_MATRIX_NAMES = {
-	0 : "rgb", 1 : "709", 2 : "unspec", 4 : "fcc", 5 : "470bg",
-	6 : "170m", 7 : "240m", 8 : "ycgco", 9 : "2020ncl", 10 : "2020cl",
-}
+## 实现已移到 _internal（YUV→RGBS 也要用）；本模块从那里导入同名函数。
 
-def _framegen_matrix_s(clip : vs.VideoNode) -> str :
-	"""源声明的矩阵名：`_Matrix` 优先，mpv 路径（只写 `_ColorSpace`）退到它；
-	RGB 源通常没有矩阵属性，就按 `_Primaries` 选（BT.2020 → 2020ncl），否则按 709。
-
-	取首帧属性是 vpy 构图期的常规做法（k7sfunc 其它模块读 `_ColorRange` 也一样），
-	代价只有首帧解码一次，换来 RGB→YUV 那一步不会把 BT.2020 的 HDR 当成 709。
-	"""
-	matrix = None
-	primaries = None
-	try :
-		props = clip.get_frame(0).props
-		matrix = props.get("_Matrix")
-		if matrix is None :
-			matrix = props.get("_ColorSpace")
-		primaries = props.get("_Primaries")
-	except Exception :
-		matrix = primaries = None
-	if matrix is not None :
-		return _FRAMEGEN_MATRIX_NAMES.get(int(matrix), "709")
-	if primaries is not None and int(primaries) == 9 :  # BT.2020
-		return "2020ncl"
-	return "709"
 
 
 def _dll_version(path) :
@@ -2081,13 +2056,13 @@ def FRAMEGEN_VPY(
 		if clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 32 :
 			src = clip
 		else :
-			src = core.resize.Bilinear(clip, format=vs.RGBS)
+			src = _resize_rgbs(clip)
 	elif yuv_in :
 		src = clip
 	elif clip.format.sample_type == vs.FLOAT and clip.format.bits_per_sample == 32 :
 		src = clip
 	else :
-		src = core.resize.Bilinear(clip, format=vs.RGBS)
+		src = _resize_rgbs(clip)
 	if stages :
 		stages.mark("prep")
 
@@ -2183,9 +2158,10 @@ def FRAMEGEN_VPY(
 	if stages :
 		stages.mark("framegen")
 
-	## 输出格式与输入相同：YUV 源原样交给 mpv；只有 RGB 源才转回 10bit YUV
+	## 输出格式与输入相同：YUV 源原样交给 mpv；只有 RGB 源才转回 10bit YUV。
+	## RGB 帧上残留 _Matrix（插件复制来的源属性）会让 Bilinear 报 1026，先剥掉。
 	out = fg if yuv_in else core.resize.Bilinear(
-		fg, format=vs.YUV420P10, matrix_s=_framegen_matrix_s(input))
+		_strip_color(fg), format=vs.YUV420P10, matrix_s=_framegen_matrix_s(input))
 
 	## 插件已把输出帧率乘以 multi，并逐帧写好 _Duration/_AbsoluteTime；只有源没有帧率时才兜底
 	if not out.fps_num or not out.fps_den :

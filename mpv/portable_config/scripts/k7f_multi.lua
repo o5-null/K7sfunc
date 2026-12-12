@@ -33,7 +33,7 @@ vf_playkit 只在滤镜创建时读取它们，所以这些改动和倍数一样
   script-message-to k7f_multi cut 0.2        （clear = 跟随滤镜默认 0.12）
   script-message-to k7f_multi dup 0.01       （clear = 跟随滤镜默认 0.005）
   script-message-to k7f_multi mode 2         （0 low / 1 medium / 2 high，clear = 默认 1）
-  script-message-to k7f_multi sr 1080        （超分上限：1080=h:1080 / w:1920 / h:1080,w:1920 / 2x / dlaa）
+  script-message-to k7f_multi sr 1080        （上限：裸数字/h:1080/w:1920/h:1080,w:1920/1920x1080/2x/dlaa）
   script-message-to k7f_multi sr 1080 only   （仅超分，不插帧；等价 multi=1）
   script-message-to k7f_multi sr dlaa        （不放大，只在源尺寸上超分+锐化）
   script-message-to k7f_multi sr clear       （关闭超分）
@@ -588,6 +588,39 @@ for _, key in ipairs(EXTRA_ORDER) do
 	end)
 end
 
+-- 超分目标写法（与 vpy 侧 FRAMEGEN_SR_SIZE 同一套）：
+--   1080 / 1080p      裸数字 = 限高
+--   h:1080 / w:1920   单轴上限
+--   h:1080,w:1920     两轴上限，先到的那条轴停住（逗号在 user-data 里是合法的）
+--   1920x1080         两轴尺寸（等比源就是该尺寸，否则按上限收）
+--   2x / 1.5x / 2倍   相对倍率
+--   dlaa             不放大，只在源尺寸超分 + 锐化
+-- 这里只做形状校验；「目标不大于源、自动跳过」由 vpy 按源尺寸判。
+local function is_sr_target(body)
+	local text = body:lower():gsub('%s+', '')
+	if text == 'dlaa' then
+		return true
+	end
+	if text:match('^%d+%.?%d*x$') or text:match('^%d+%.?%d+倍$') then
+		return true
+	end
+	if text:match('^%d+x%d+$') or text:match('^%d+ %d+$') then
+		return true
+	end
+	if text:match('^%d+p?$') then
+		return true
+	end
+	local parts = 0
+	for part in text:gmatch('[^,]+') do
+		local axis, value = part:match('^([hw]):(%d+p?$)')
+		if not axis or not value then
+			return false
+		end
+		parts = parts + 1
+	end
+	return parts > 0
+end
+
 -- DLSS 超分：`sr 2x` / `sr 1.5x` / `sr 1080p` / `sr clear`，后缀 only = 仅超分。
 -- 目标写法由 vpy 侧（FRAMEGEN_SR_SIZE）按源尺寸折算成绝对像素；这里只负责落盘与注入。
 mp.register_script_message('sr', function(text)
@@ -602,7 +635,7 @@ mp.register_script_message('sr', function(text)
 		sr = nil
 		sr_only = false
 	else
-		if not body:match('^%d') and not body:lower():match('^dlaa$') then
+		if not is_sr_target(body) then
 			mp.osd_message('超分：无效目标 ' .. body, 2)
 			return
 		end

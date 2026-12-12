@@ -56,7 +56,9 @@ function M.parse_user_data(text)
 	return opts
 end
 
--- vf 参数用 `:` 分隔，所以值里出现这些字符会破坏整条滤镜
+-- vf 参数用 `:` 分隔，user-data 内部用 `;` 分隔，这些字符会破坏整条滤镜。
+-- 逗号例外：超分上限「h:1080,w:1920」必须用逗号；user-data 里的逗号是安全的
+-- （parse_user_data 把逗号当分号，vpy 侧 FRAMEGEN_SR_SIZE 也接受）。
 function M.encode_value(value)
 	local text = tostring(value)
 
@@ -64,8 +66,8 @@ function M.encode_value(value)
 		return false, '空值'
 	end
 
-	if text:find('[%s:,;="]') then
-		return false, '值里不能有空白或 : , ; = "'
+	if text:find('[%s:;="]') then
+		return false, '值里不能有空白或 : ; = "'
 	end
 
 	return true, text
