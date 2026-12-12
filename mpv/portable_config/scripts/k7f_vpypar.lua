@@ -1218,7 +1218,7 @@ local function value_of(item)
             if sr == '' then return 'clear' end
             return sr .. (st.sr_only and ' only' or '')
         end
-        return tonumber(st.sro) == 1 and '1' or '0'
+        return tonumber(st.sro) == 0 and '0' or '1'
     end
     return ensure_bucket(item.entry.name or '')[item.p.key]
 end
