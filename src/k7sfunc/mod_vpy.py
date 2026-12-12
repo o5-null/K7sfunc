@@ -206,6 +206,18 @@ def _stage_mark(stage : str) -> None :
 		call.stage = stage
 
 
+def _user_multi_absent(user_data) -> bool :
+	"""user_data 里有没有写 multi：没写才算"只给 sr"，写了（哪怕等于默认值）就照用户的值走。"""
+	if not user_data :
+		return True
+	text = str(user_data)
+	for part in text.replace(";", ",").replace("\n", ",").split(",") :
+		key = part.split("=", 1)[0].strip().lower()
+		if key == "multi" :
+			return False
+	return True
+
+
 def _bind_values(values : dict) -> None :
 	"""把解析后的参数挂到上下文：失败报告里要能看见用户到底选了什么。"""
 
@@ -2009,6 +2021,10 @@ def FRAMEGEN_VPY(
 		values["sr_sharpness"] = float(values["sr_sharpness"])
 	if engine == "vdlssg" and values["multi"] == 1 and not values["sr"] :
 		raise vs.Error("FRAMEGEN_VPY: multi=1 是“只超分不插帧”，需要同时给 sr（如 sr=1080、sr=dlaa）")
+	# 只给 sr、没给 multi 时按只超分处理（与插件 applySrOnlyDefault 一致）；
+	# 快照 user_data 里有没有写 multi，用户显式写的值优先。
+	if engine == "vdlssg" and values.get("sr") and _user_multi_absent(user_data) :
+		values["multi"] = 1
 	_bind_values(values)
 	# 链级驻留：核心不支持时这里会把 resident 折回 0 并提示一次
 	chain = VPY_GPU_CHAIN(values["resident"])
