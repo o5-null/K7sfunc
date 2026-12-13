@@ -2026,8 +2026,12 @@ def FRAMEGEN_VPY(
 		_width = int(round(clip.width * values["pre_h"] / clip.height / 2.0)) * 2
 		clip = core.resize.Bicubic(clip, width=_width, height=values["pre_h"])
 	# 超分目标按预缩后的尺寸折算：2x 指最终交付尺寸相对实际送进插帧的源。
-	# 折算不出尺寸（目标不大于源，或写了 dlaa）时 sr_dlaa=True：插件在源尺寸上跑 SR，
-	# 只有锐化生效。sr_target 始终送折算后的绝对尺寸，插件不做二次推测。
+	# 目标不大于源（或写了 dlaa）时 sr_dlaa=True：只在源尺寸上跑 SR，只有锐化生效。
+	#   - 显式 `dlaa`：用户要的就是 DLAA，照常下发，由插件按 multi 决定能否真的跑
+	#     （当前构建 multi>1 时插件会禁用并打 warning）；
+	#   - `sr` 写了目标但折算不出放大（源已经是 1080p、写了 1080）：自动退回 DLAA，
+	#     只保留锐化，而不是让一个过期的菜单值把整条链打断。
+	# sr_target 始终送折算后的绝对尺寸，插件不做二次推测。
 	sr_target = ""
 	sr_dlaa = False
 	if values.get("sr") :

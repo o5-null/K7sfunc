@@ -66,17 +66,16 @@ def _even(value : float) -> int :
 	return value if value % 2 == 0 else value + 1
 
 def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "sr") -> str :
-	"""把 `sr` 的写法折算成插件需要的绝对 "WxH"；空串表示不超分。
+	"""把 `sr` 的写法折算成插件需要的绝对 "WxH"；空串表示"不放大"（DLAA 或无事可做）。
 
-	支持的写法：
-	  * `1080` / `1080p` / `4k` —— 目标高度，宽度按源宽高比折算（短边语义，不拉伸）
+	支持的写法（一律是**上限**语义，只缩不拉伸）：
+	  * `1080` / `1080p` / `4k` —— 目标高度，宽度按源宽高比折算（默认写法）
+	  * `h:1080` / `w:1920` / `h:1080,w:1920` —— 上限：只限一轴时另一轴跟随源比例，
+	    两轴都给时先到达的那个轴停住
 	  * `2x` / `2`（≤16 的整数或小数）—— 相对倍率
-	  * `h:1080` / `w:1920` / `h:1080,w:1920` —— 上限：只限一个轴时另一轴跟随源比例，
-	    两轴都给时先到达的那个轴停住，**不做拉伸**
 	  * `1920x1080` / `1920 1080` —— 绝对尺寸（旧写法，按给定尺寸送）
 
-	插件只做 upscale。目标不大于源时返回空串（"自动"）：超分没有可放大的东西，
-	插件侧也会同样丢掉这个 pass，而不是让整条链失败。
+	插件只做 upscale：结果框两轴都不大于源时返回空串，调用方据此走 DLAA（只锐化）。
 	"""
 
 	text = str(spec or "").strip().lower()
@@ -85,19 +84,34 @@ def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "s
 	if text == "dlaa" :
 		# DLAA 由调用方用 sr 的空目标表达（sharpness 仍生效），这里不折算尺寸
 		return ""
+	base_w, base_h = width, height
+	target_w, target_h = _sr_target_box(text, width, height, func_name)
+	# 自动：结果框两轴都不大于源时超分无事可做。返回空串让调用方跳过这一步（插件侧同样会丢弃），
+	# 而不是让一个过期的菜单值把整条链打断。
+	if target_w <= base_w and target_h <= base_h :
+		return ""
+	return f"{target_w}x{target_h}"
+
+def _sr_target_box(text : str, width : int, height : int, func_name : str) -> typing.Tuple[int, int] :
+	"""`FRAMEGEN_SR_SIZE` 的尺寸折算部分（不含"没有增益就跳过"的判断）。
+
+	单独拆出来给 DLAA 用：DLAA 要的就是"源尺寸的框"，而 `FRAMEGEN_SR_SIZE` 对同尺寸
+	返回空串（表示不超分），调用方拿不到尺寸就分不清"没给目标"与"目标等于源"。
+	"""
 
 	target_w = target_h = 0
 	if text in _SR_HEIGHTS :
 		target_h = _SR_HEIGHTS[text]
+		target_w = _even(width * target_h / height)
 	elif re.fullmatch(r"\d+(?:\.\d+)?x", text) or re.fullmatch(r"\d+\.\d+", text) :
 		factor = float(text.rstrip("x"))
 		if factor <= 1.0 :
-			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {spec!r}")
+			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {text!r}")
 		target_w, target_h = _even(width * factor), _even(height * factor)
 	elif text.isdigit() and int(text) <= 16 :
 		factor = int(text)
 		if factor <= 1 :
-			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {spec!r}")
+			raise vs.Error(f"模块 {func_name} 的 sr 倍率必须大于 1，收到 {text!r}")
 		target_w, target_h = _even(width * factor), _even(height * factor)
 	elif text.isdigit() :
 		# 裸数字 = 目标高度（用户：「直接（1080）就是 h=1080」）
@@ -125,7 +139,7 @@ def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "s
 				w_value = int(numbers[0])
 				h_value = int(numbers[1])
 			if not h_value or not w_value :
-				raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 读不出两个数字")
+				raise vs.Error(f"模块 {func_name} 的 sr 上限 {text!r} 读不出两个数字")
 			scale = min(w_value / width, h_value / height)
 			target_w, target_h = _even(width * scale), _even(height * scale)
 		elif axes and len(numbers) == 1 :
@@ -138,7 +152,7 @@ def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "s
 				target_w = value
 				target_h = _even(height * target_w / width)
 			else :
-				raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 只给了一个数字，"
+				raise vs.Error(f"模块 {func_name} 的 sr 上限 {text!r} 只给了一个数字，"
 							   f"不能同时标记宽和高；要两轴上限定写 h:1080,w:1920")
 			if not 200 <= max(target_w, target_h) <= 65535 :
 				raise vs.Error(f"模块 {func_name} 的 sr 上限 {target_w}x{target_h} 超出范围")
@@ -149,17 +163,13 @@ def FRAMEGEN_SR_SIZE(spec : str, width : int, height : int, func_name : str = "s
 				scale = min(target_w / width, target_h / height)
 				target_w, target_h = _even(width * scale), _even(height * scale)
 		elif len(numbers) == 1 and axes :
-			raise vs.Error(f"模块 {func_name} 的 sr 上限 {spec!r} 缺少轴标记")
+			raise vs.Error(f"模块 {func_name} 的 sr 上限 {text!r} 缺少轴标记")
 		else :
-			raise vs.Error(f"模块 {func_name} 的 sr 需要 1080、h:1080、w:1920、1920x1080 这样的目标尺寸，收到 {spec!r}")
+			raise vs.Error(f"模块 {func_name} 的 sr 需要 1080、h:1080、w:1920、1920x1080 这样的目标尺寸，收到 {text!r}")
 
 	if target_w > 65535 or target_h > 65535 :
 		raise vs.Error(f"模块 {func_name} 的 sr 目标 {target_w}x{target_h} 超出插件上限 65535")
-	# 自动：目标不大于源时超分无事可做。返回空串让调用方跳过这一步（插件侧同样会丢弃），
-	# 而不是让一个过期的菜单值把整条链打断。
-	if target_w <= width or target_h <= height :
-		return ""
-	return f"{target_w}x{target_h}"
+	return target_w, target_h
 
 def FRAMEGEN_HUB(
 	input : vs.VideoNode,

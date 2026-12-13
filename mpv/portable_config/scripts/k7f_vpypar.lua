@@ -139,6 +139,8 @@ local ENGINES = {
         script = '~~/vs/MEMC_DLSSG_NV.vpy',
         multi = { 2, 3, 4, 5, 6 }, default_multi = '3',
         preset = true,
+        -- 超分/锐化/顺序归 k7f_multi：这里是向它转发的菜单项，不是本脚本的状态
+        sr = true,
     },
     ['memc_xessfg_nv.vpy'] = {
         title = 'XeSS-FG', engine = 'vxessfg', layer = 'framegen',
@@ -210,6 +212,38 @@ local FRAMEGEN_CHOICES = {
 local function build_params(def)
     local list = {}
     local function add(p) list[#list + 1] = p end
+
+    -- DLSS-G 的超分/锐化/顺序不在这里：它们归 k7f_multi 管（它落盘并注入 vf 链），
+    -- 本脚本只在菜单里转发命令并读取显示，避免两边各存一份、互相覆盖。
+    -- srKey = 发给 k7f_multi 的消息名（它的消息就是 sr / srsharp / sro）。
+    if def.sr then
+        add({
+            key = 'sr', name = '超分上限', default = '', sr_key = 'sr',
+            choices = {
+                { '关', 'clear' },
+                { '1080（限高）', '1080' }, { '1440（限高）', '1440' }, { '2160 / 4K（限高）', '2160' },
+                { 'w:1920', 'w:1920' }, { 'w:2560', 'w:2560' },
+                { 'h:1080,w:1920', 'h:1080,w:1920' }, { 'h:1440,w:2560', 'h:1440,w:2560' },
+                { '2x', '2x' }, { '1.5x', '1.5x' },
+                { '1080 仅超分', '1080 only' }, { '4K 仅超分', '2160 only' },
+                { 'DLAA（只锐化）', 'dlaa' },
+            },
+        })
+        add({
+            key = 'sr_order', name = '超分顺序', default = '1', sr_key = 'sro',
+            -- 0 = 先超分再插帧（零拷贝，插帧在目标尺寸）；1 = 先插帧再超分。
+            -- 控件里按“先插帧”在前的顺序排，值仍发给 k7f_multi（它按 0/1 存）。
+            choices = { { '先插帧再超分（默认）', '1' }, { '先超分再插帧', '0' } },
+        })
+        add({
+            key = 'sr_sharpness', name = '超分锐化', default = '', sr_key = 'srsharp',
+            -- DLSS 锐化 -1..1；clear = 运行时默认 0。只在超分 / DLAA 生效时可用
+            choices = {
+                { '关（默认）', 'clear' }, { '-0.5（更软）', '-0.5' }, { '-0.25', '-0.25' },
+                { '0.25', '0.25' }, { '0.5', '0.5' }, { '0.75（更强）', '0.75' },
+            },
+        })
+    end
 
     if def.multi then
         add({
@@ -492,7 +526,7 @@ local function global_value(key)
     return gst()[key]
 end
 
-local function label_of(p, value)
+local function value_label(p, value)
     for _, c in ipairs(p.choices) do
         if c[2] == value then return c[1] end
     end
@@ -500,15 +534,26 @@ local function label_of(p, value)
 end
 
 local function global_label(p)
-    return label_of(p, global_value(p.key))
+    return value_label(p, global_value(p.key))
 end
 
--- 层专属项：该引擎参数键不在 ENGINE_GLOBAL 里的那些
+-- 层专属项：该引擎参数键不在 ENGINE_GLOBAL 里的那些；
+-- 转发给 k7f_multi 的项（sr_key）本脚本不存状态，也不出现在这一层。
 local function local_params(def)
     local map = ENGINE_GLOBAL[def.engine] or {}
     local out = {}
     for _, p in ipairs(def.params) do
-        if not map[p.key] then out[#out + 1] = p end
+        if not map[p.key] and not p.sr_key then out[#out + 1] = p end
+    end
+    return out
+end
+
+-- 转发给 k7f_multi 的项（DLSS 超分/顺序/锐化）：它们的状态在 k7f_multi 那边，
+-- 这里只负责列出、显示和发消息。
+local function forwarded_params(def)
+    local out = {}
+    for _, p in ipairs(def.params) do
+        if p.sr_key then out[#out + 1] = p end
     end
     return out
 end
@@ -1099,30 +1144,27 @@ local reopen_suppressed = false
 -- kind='local' 用该层引擎自己的桶。
 local ON_OFF = { { '关', '0' }, { '开', '1' } }
 
--- DLSS 超分：直接菜单（menu.conf）只放关闭与简单倍率，这里补上限档、DLAA、顺序与锐化。
--- 值直接发给 k7f_multi（它是超分状态的唯一所有者），面板不存这些键。
-local SR_CHOICES = {
-    { '关闭', 'clear' },
-    { '1.5×', '1.5x' },
-    { '2×', '2x' },
-    { '仅超分 1.5×', '1.5x only' },
-    { '仅超分 2×', '2x only' },
-}
-local SRO_CHOICES = { { '先超分再插帧', '0' }, { '先插帧再超分', '1' } }
--- 锐化 -1..1；0 = 运行时默认（等于不注入）
-local SRSHARP_CHOICES = {
-    { '关闭（默认）', 'clear' },
-    { '-0.5（更软）', '-0.5' },
-    { '-0.25', '-0.25' },
-    { '0.25', '0.25' },
-    { '0.5', '0.5' },
-    { '0.75（更强）', '0.75' },
-}
+-- DLSS 超分/顺序/锐化：本脚本不存这些键，改值直接发脚本消息给 k7f_multi
+-- （它是超分状态的唯一所有者，负责落盘并注入 vf 链）；菜单项在补帧层后面动态列出。
 
 -- 读 k7f_multi 落盘的状态（只读，用于显示当前值；改值走 script-message）
 local function multi_state()
     local data = B.read_json(resolve_path('~~/_cache/k7f_multi.json'))
     return type(data) == 'table' and data or {}
+end
+
+-- 转发项当前值（与 k7f_multi 会话状态的键一致：sr / sr_only / sro / sr_sharpness）
+local function forward_value(p, st)
+    if p.sr_key == 'srsharp' then
+        local sharp = tonumber(st.sr_sharpness)
+        return sharp and ('%g'):format(sharp) or 'clear'
+    end
+    if p.sr_key == 'sro' then
+        return tonumber(st.sro) == 0 and '0' or '1'
+    end
+    local sr = tostring(st.sr or '')
+    if sr == '' then return 'clear' end
+    return sr .. (st.sr_only and ' only' or '')
 end
 
 local function stack_choices(key)
@@ -1167,37 +1209,26 @@ local function menu_entries()
                 items[#items + 1] = {
                     kind = 'local', p = p, entry = entry,
                     text = ('[%s] %s：%s'):format(LAYER_TITLES[layer], p.name,
-                        label_of(p, ensure_bucket(entry.name or '')[p.key])) ,
+                        value_label(p, ensure_bucket(entry.name or '')[p.key])) ,
                 }
             end
         end
     end
 
-    -- DLSS 超分：直接菜单只给关闭/倍率，这里补上限档、DLAA、sr_order 与锐化。
+    -- DLSS 超分：直接菜单只给关闭/倍率，这里补上限档、DLAA、顺序与锐化。
     -- 值不存进面板状态，直接转给 k7f_multi（它落盘并注入当前链）。
+    -- 追加到补帧层后面，读的是 k7f_multi 落盘的状态（实时，不缓存）。
     local fg = present.framegen
-    if fg and fg.def.engine == 'vdlssg' then
-        local st = multi_state()
-        local sr = tostring(st.sr or '')
-        items[#items + 1] = {
-            kind = 'action', message = 'sr',
-            p = { name = 'DLSS 超分', choices = SR_CHOICES },
-            text = ('DLSS 超分：%s'):format(
-                sr == '' and '关闭' or (sr .. (st.sr_only and '（仅超分）' or ''))),
-        }
-        items[#items + 1] = {
-            kind = 'action', message = 'sro',
-            p = { name = '超分顺序', choices = SRO_CHOICES },
-            text = ('超分顺序：%s'):format(
-                tonumber(st.sro) == 0 and '先超分后插帧' or '先插帧后超分（默认）'),
-        }
-        local sharp = tonumber(st.sr_sharpness)
-        items[#items + 1] = {
-            kind = 'action', message = 'srsharp',
-            p = { name = '超分锐化', choices = SRSHARP_CHOICES },
-            text = ('超分锐化：%s'):format(
-                sharp and ('%g'):format(sharp) or '关闭（默认）'),
-        }
+    local st = (fg and fg.def.engine == 'vdlssg') and multi_state() or nil
+    if st then
+        for _, p in ipairs(forwarded_params(fg.def)) do
+            items[#items + 1] = {
+                kind = 'action', message = p.sr_key,
+                p = { name = p.name, choices = p.choices },
+                text = ('[%s] %s：%s'):format(LAYER_TITLES.framegen, p.name,
+                    value_label(p, forward_value(p, st))),
+            }
+        end
     end
 
     return items
@@ -1209,17 +1240,8 @@ local function value_of(item)
     elseif item.kind == 'global' then
         return gst()[item.p.key]
     elseif item.kind == 'action' then
-        local st = multi_state()
-        if item.message == 'srsharp' then
-            local sharp = tonumber(st.sr_sharpness)
-            return sharp and ('%g'):format(sharp) or 'clear'
-        end
-        if item.message == 'sr' then
-            local sr = tostring(st.sr or '')
-            if sr == '' then return 'clear' end
-            return sr .. (st.sr_only and ' only' or '')
-        end
-        return tonumber(st.sro) == 0 and '0' or '1'
+        -- 超分的状态只有 k7f_multi 有：从它落盘的 JSON 读当前值
+        return forward_value(item.p, multi_state())
     end
     return ensure_bucket(item.entry.name or '')[item.p.key]
 end

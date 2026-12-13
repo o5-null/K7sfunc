@@ -17,7 +17,7 @@ Multi = 3            # <1|2|3|4|5|6> 整数，帧率倍数；每对相邻源帧�
 Resident = 0         # <0|1|2> GPU 驻留：0 旧行为 / 1 链头上传+链尾回读 / 2 链头上传、链尾不回读（仅 interop 宿主）
 Scene = 0.12         # 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭；闪光/曝光跳变不会误判，快节奏可调 0.15~0.2
 Dup = 0.005          # 浮点，节奏阈值（一拍二/三，32px 块内亮度最大差）；驻留时传给 GPU_CADENCE，非驻留时给插件内建检测；0 关闭
-Sr = ""              # 字符串，超分上限：1080（= h:1080 限高）/ w:1920 / h:1080,w:1920 / 1920x1080 / 2x / dlaa（只锐化）；空 = 不超分；按源比例缩放不拉伸，目标不大于源时跳过
+Sr = ""              # 字符串，目标分辨率上限（只放不拉伸）：1080（= h:1080，默认写法）/ 1080p / 4k / w:1920 / h:1080,w:1920（先到的轴停住）；1920x1080 旧写法 / 2x 倍率；空 = 无目标 → DLAA（只锐化）
 Sr_Order = 1         # 整数，超分位置：1 = 先补帧再超分（默认，补帧在源尺寸、交付帧逐张放大）；0 = 先超分再补帧（补帧在目标尺寸、零拷贝）
 Sr_Sharp = 0.0       # 浮点，DLSS 锐化 -1..1（0 = 默认不锐化），只在超分 / DLAA 时生效
 Gpu = None           # 整数，显卡序号，0 为排序一号；None 跟随 sm86 代理安装时选中的卡（多显卡推荐）
@@ -47,6 +47,8 @@ out = k7f.FRAMEGEN_VPY(
 	user_data=globals().get("user_data"),
 	multi=Multi, resident=Resident, scene=Scene, duplicate=0, cadence=Dup,
 	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
+	# DLAA（目标分辨率为空、只给锐化）当前与插帧不共存：插件会禁用 SR 并打一条 warning。
+	# 需要真正放大就写 Sr = "1080" 这样的目标分辨率；只想要 DLAA 就用 multi=1。
 	sr=Sr, sr_order=Sr_Order, sr_sharpness=Sr_Sharp, stats=Stats,
 	stack=bool(Resident),
 )
