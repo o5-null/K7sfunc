@@ -186,6 +186,7 @@ def FRAMEGEN_HUB(
 	sr : typing.Optional[str] = None,
 	sr_order : int = 1,
 	sr_sharpness : float = 0.0,
+	sr_preset : typing.Literal["K", "M", "L"] = "K",
 ) -> vs.VideoNode :
 
 	_validate_input_clip(func_name, input)
@@ -200,6 +201,12 @@ def FRAMEGEN_HUB(
 		_validate_numeric(func_name, "sr_sharpness", sr_sharpness, min_val=-1.0, max_val=1.0)
 	elif sr_sharpness :
 		raise vs.Error(f"模块 {func_name} 的 sr_sharpness 需要同时给 sr（sharpness 只在超分/DLAA 里生效）")
+	# 超分预设：大小写不敏感（插件侧 srPresetLetter 统一转大写），这里收下后统一成大写下达；
+	# 与 sr_sharpness 不同，它**不要求**同时给 sr —— 插件把值记住，等真正跑超分 / DLAA 时才用
+	sr_preset = str(sr_preset or "K").strip().upper()
+	if engine_ns != "vdlssg" and sr_preset != "K" :
+		raise vs.Error(f"模块 {func_name} 的 sr_preset 只有 DLSS（vdlssg）支持")
+	_validate_literal(func_name, "sr_preset", sr_preset, ["K", "M", "L"])
 	# multi=1 = 只超分不插帧；插件要求必须同时给 sr
 	if multi == 1 and not sr :
 		raise vs.Error(f"模块 {func_name} 的 multi=1 表示只超分不插帧，需要同时给 sr")
@@ -251,6 +258,8 @@ def FRAMEGEN_HUB(
 			args["sr_order"] = sr_order
 		if sr_sharpness :
 			args["sr_sharpness"] = float(sr_sharpness)
+		# 预设跟着超分一起下发（会话级：插件在装载代理前就把它写进引擎包的 ini，用完回滚）
+		args["sr_preset"] = sr_preset
 	if camera :
 		args["camera"] = camera
 	if gpu is not None :
@@ -284,6 +293,7 @@ def DLSSG_NV(
 	sr : typing.Optional[str] = None,
 	sr_order : typing.Literal[0, 1] = 1,
 	sr_sharpness : float = 0.0,
+	sr_preset : typing.Literal["K", "M", "L"] = "K",
 	log : bool = False,
 ) -> vs.VideoNode :
 	"""DLSS-G 补帧，可选叠加 DLSS 超分 / DLAA 锐化。
@@ -294,6 +304,10 @@ def DLSSG_NV(
 	在源尺寸上跑 SR，只有 `sr_sharpness` 生效。`sr_order` 1（默认）= 先补帧再超分：补帧在源尺寸做、
 	交付帧（含生成帧）逐张放大；0 = 先超分再补帧（补帧在目标尺寸，零拷贝）。`multi=1` 表示只超分、不插帧（必须同时给 `sr`，此时
 	`sr_order` 无效）。
+
+	`sr_preset` 是引擎包 `[SuperResolution]` 的预设：`K`（默认，DLSS 4.5 原厂预设）、
+	`M`（INT8 精度档，即旧版固定选择）、`L`（INT8 性能档），大小写不敏感。它是会话级设置
+	（插件装载代理前把字母写进引擎包 ini，用完回滚），不给 `sr` 也可以先写，真正跑超分 / DLAA 时才生效。
 	"""
 
 	func_name = "DLSSG_NV"
@@ -311,6 +325,7 @@ def DLSSG_NV(
 		sr=sr,
 		sr_order=sr_order,
 		sr_sharpness=sr_sharpness,
+		sr_preset=sr_preset,
 		log=log,
 		func_name=func_name,
 	)

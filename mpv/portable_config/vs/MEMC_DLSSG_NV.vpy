@@ -20,6 +20,8 @@ Dup = 0.005          # 浮点，节奏阈值（一拍二/三，32px 块内亮度
 Sr = ""              # 字符串，目标分辨率上限（只放不拉伸）：1080（= h:1080，默认写法）/ 1080p / 4k / w:1920 / h:1080,w:1920（先到的轴停住）；1920x1080 旧写法 / 2x 倍率；空 = 无目标 → DLAA（只锐化）
 Sr_Order = 1         # 整数，超分位置：1 = 先补帧再超分（默认，补帧在源尺寸、交付帧逐张放大）；0 = 先超分再补帧（补帧在目标尺寸、零拷贝）
 Sr_Sharp = 0.0       # 浮点，DLSS 锐化 -1..1（0 = 默认不锐化），只在超分 / DLAA 时生效
+Sr_Preset = "K"      # <K|M|L> 超分预设：K = DLSS 4.5 原厂默认；M = INT8 精度档（旧版固定选择）；L = INT8 性能档；
+                     # 会话级（插件装载代理前写进引擎包 [SuperResolution] Mode = <预设>-INT8，用完回滚）；没开 Sr 也会记住，开超分 / DLAA 时才生效
 Gpu = None           # 整数，显卡序号，0 为排序一号；None 跟随 sm86 代理安装时选中的卡（多显卡推荐）
 Pre_H = 0            # >0 时先把源预缩到这个高度再补帧（4K 6× 显存吃紧时可填 1080）
 Preset = "a"         # <a|c> DLSS-G 模型预设（进程内固定，重建滤镜才换档）：a = 默认模型（与旧版本逐位一致）；c = FG Lite，每生成帧省约 13% GPU 时间、静态画面与 a 逐像素相同、HUD/遮挡边缘略软；跑过 c 后引擎包里的 dlssg_sm86.ini 就停在 C
@@ -49,7 +51,7 @@ out = k7f.FRAMEGEN_VPY(
 	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
 	# DLAA（目标分辨率为空、只给锐化）当前与插帧不共存：插件会禁用 SR 并打一条 warning。
 	# 需要真正放大就写 Sr = "1080" 这样的目标分辨率；只想要 DLAA 就用 multi=1。
-	sr=Sr, sr_order=Sr_Order, sr_sharpness=Sr_Sharp, stats=Stats,
+	sr=Sr, sr_order=Sr_Order, sr_sharpness=Sr_Sharp, sr_preset=Sr_Preset, stats=Stats,
 	stack=bool(Resident),
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out

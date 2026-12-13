@@ -9,7 +9,7 @@
 
 约定（与 k7f_vpypar.lua 的参数表一致，改键名要两边一起改）：
     优先级  字面量 < 环境变量 `<NS>_<KEY>` < user_data
-    键名    multi / scene / camera / preset / sr / sr_order / sr_sharpness / pre_h / gpu / log / stats
+    键名    multi / scene / camera / preset / sr / sr_order / sr_sharpness / sr_preset / pre_h / gpu / log / stats
 
 本模块不抛"参数非法"以外的异常：上行报告写失败只影响 OSD，不能打断播放。
 """
@@ -67,7 +67,7 @@ STATS_INTERVAL = 0.5
 
 # 每个引擎在 vpy 里暴露哪些参数通道（决定 env / user_data 认哪些键、报告里有哪些字段）
 FRAMEGEN_VPY_OPTIONS = {
-	"vdlssg" : ("multi", "scene", "duplicate", "cadence", "force8bit", "preset", "sr", "sr_order", "sr_sharpness", "pre_h", "gpu", "resident", "log", "stats"),
+	"vdlssg" : ("multi", "scene", "duplicate", "cadence", "force8bit", "preset", "sr", "sr_order", "sr_sharpness", "sr_preset", "pre_h", "gpu", "resident", "log", "stats"),
 	"vxessfg" : ("multi", "scene", "duplicate", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
 	"vvfg" : ("multi", "mode", "scene", "duplicate", "cadence", "force8bit", "pre_h", "gpu", "resident", "log", "stats"),
 	"vfsr4" : ("scene", "duplicate", "force8bit", "camera", "pre_h", "gpu", "resident", "log", "stats"),
@@ -138,6 +138,9 @@ _FRAMEGEN_VALUE_SPECS = {
 	"sr_order" : (int, 1, 1),
 	# DLSS 锐化：-1..1，0 为运行时默认；只在 sr 生效时可用
 	"sr_sharpness" : (float, -1.0, 1.0),
+	# 超分预设 K/M/L（大小写不敏感）：K = DLSS 4.5 原厂默认，M = INT8 精度档，L = INT8 性能档；
+	# 会话级设置，不给 sr 也能先写，合法性交给插件报错（与 preset 同一处理）
+	"sr_preset" : (str, None, None),
 	"model" : ("text", None, None),
 	"ensemble" : (bool, None, None),
 	"backend" : ("text", None, None),
@@ -1927,6 +1930,9 @@ def FRAMEGEN_VPY(
 	sr_order : int = 1,
 	# DLSS 锐化（-1..1），只在 sr 生效时可用：有目标时叠加在超分结果上，无目标时就是 DLAA
 	sr_sharpness : float = 0.0,
+	# 超分预设：K（默认，DLSS 4.5 原厂）/ M（INT8 精度档）/ L（INT8 性能档）；
+	# 大小写不敏感。会话级设置，不给 sr 也能先写，等真正超分 / DLAA 时才生效
+	sr_preset : str = "K",
 	model : typing.Optional[str] = None,
 	ensemble : bool = False,
 	backend : str = "auto",
@@ -1974,6 +1980,7 @@ def FRAMEGEN_VPY(
 		"force8bit" : bool(force8bit),
 		"camera" : camera,
 		"preset" : preset, "sr" : sr, "sr_order" : sr_order, "sr_sharpness" : sr_sharpness,
+		"sr_preset" : sr_preset,
 		"model" : model, "ensemble" : bool(ensemble),
 		"backend" : backend,
 		"pre_h" : pre_h, "gpu" : gpu, "log" : bool(log),
@@ -2097,6 +2104,10 @@ def FRAMEGEN_VPY(
 			args["sr_order"] = int(values["sr_order"])
 		if values.get("sr_sharpness") :
 			args["sr_sharpness"] = float(values["sr_sharpness"])
+		# 预设跟着 sr 一起下发：插件在装载代理前把它写进引擎包 ini，用完回滚。
+		# 缺省/空值不发：插件自己的缺省就是 K，少一个参数少一次会话参数比对
+		if str(values.get("sr_preset") or "").strip().lower() not in ("", "k") :
+			args["sr_preset"] = values["sr_preset"]
 
 	# 只传插件签名里真有的参数：老构建没有 duplicate_threshold / force8bit，新构建才有
 	plugin_info = VPY_PLUGIN_INFO(core, engine, path=plugin_path) if engine != "vaji" else None
@@ -2106,7 +2117,7 @@ def FRAMEGEN_VPY(
 		asked = [key for key in args if key not in declared and
 				 ((key == "duplicate_threshold" and values["duplicate"] != 0.005) or
 				  (key == "force8bit" and values["force8bit"]) or
-				  key in ("sr", "sr_order", "sr_sharpness"))]
+				  key in ("sr", "sr_order", "sr_sharpness", "sr_preset"))]
 		if asked :
 			_warn_unsupported(engine, plugin_info, asked)
 		args = {key : value for key, value in args.items() if key in declared}
@@ -2261,6 +2272,10 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 			summary += ("（先超分后插帧）" if not values["sr_order"] else "（先插帧后超分）")
 		if values.get("sr_sharpness") :
 			summary += " · 锐化 %g" % values["sr_sharpness"]
+		# 预设 K 是缺省档，只有换到 M/L 才写进摘要（OSD 一行放不下，默认值不必占位）
+		preset_letter = str(values.get("sr_preset") or "K").upper()
+		if preset_letter != "K" :
+			summary += " · 预设 %s" % preset_letter
 
 	params = {"multi" : values["multi"], "scene" : values["scene"]}
 	if "mode" in keys :
@@ -2272,6 +2287,9 @@ def _publish_framegen(script_file, engine : str, values : dict, fps, video_in, o
 		params["sr_order"] = values["sr_order"]
 		if values.get("sr_sharpness") :
 			params["sr_sharpness"] = values["sr_sharpness"]
+		preset_letter = str(values.get("sr_preset") or "K").upper()
+		if preset_letter != "K" :
+			params["sr_preset"] = preset_letter
 	if "camera" in keys :
 		params["camera"] = values["camera"]
 	if "force8bit" in keys :
